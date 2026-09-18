@@ -1,236 +1,135 @@
-# AI赋农 - 农业病虫害智能问答系统
+# AI赋农——农业病虫害 RAG 智能问答与辅助诊断平台
 
-基于大语言模型与RAG（检索增强生成）技术的农业病虫害智能问答系统，为农户和农业技术人员提供专业的病虫害诊断和防治建议。
+AI赋农面向农业生产场景，提供病虫害知识检索、文字问答、图片辅助识别、语音转文字、多轮问诊和诊断建议等功能。系统采用 Vue 3、FastAPI、MySQL/SQLite 和 RAG 架构，可通过 Docker 部署。
 
-## 项目简介
+## 当前 Web 端功能
 
-本系统采用前后端分离架构，集成多种AI模型服务，支持文字对话、图片识别、语音交互等多种交互方式，旨在帮助用户快速准确地识别农作物病虫害问题，并提供科学的防治方案。
+- 问答首页：文字提问、常见问题、多轮会话和流式回答
+- 图片分析：上传作物图片，返回识别结果、候选病害和置信度
+- 语音转文字：支持普通话，并提供粤语、客家话入口
+- 智能诊断：采集作物、症状、环境和图片信息，输出初步判断、依据、防治建议及免责声明
+- 农业知识库：关键词搜索、分类筛选、作物/病虫害筛选、来源和更新时间展示
+- 典型案例库：案例检索、专家或官网资料标识和防治建议
+- 历史记录、收藏、反馈、通知、隐私和安全设置
+- 管理员页面：用户、知识、案例、反馈和系统统计管理
 
-## 技术栈
+## 技术架构
 
-### 前端
-- **框架**: Vue 3 + TypeScript
-- **构建工具**: Vite
-- **UI组件库**: Element Plus
-- **状态管理**: Pinia
-- **样式**: SCSS
+浏览器 → Vue 3 + TypeScript + Pinia + Element Plus + Vite → Nginx → FastAPI → MySQL/SQLite、RAG 和模型服务。
 
-### 后端
-- **框架**: FastAPI
-- **ORM**: SQLAlchemy
-- **数据库**: MySQL（支持SQLite降级）
-- **认证**: JWT + bcrypt
-- **AI服务**: 
-  - DeepSeek (文本对话)
-  - 阿里云通义 (图片识别、语音交互)
-  - OpenAI (可选)
+主要目录：
 
-## 功能特性
+- frontend：Web 前端
+- backend：FastAPI 后端
+- data：知识库、向量索引和运行数据
+- docker-compose.yml：MySQL、后端、前端编排
+- project_plan_assets：项目展示截图
 
-- 🔐 **用户认证系统** - 安全的注册/登录机制，JWT Token认证
-- 💬 **智能对话** - 基于大语言模型的病虫害问答，支持流式输出
-- 🖼️ **图片识别** - 上传病虫害图片，AI智能识别并给出诊断建议
-- 🎙️ **语音交互** - 支持语音输入（ASR）和语音输出（TTS）
-- 📁 **多会话管理** - 创建、管理多个对话会话，历史记录持久化
-- 🔄 **多模型支持** - 支持多种AI服务商，自动降级切换
-- 📎 **文件管理** - 图片上传、存储和管理
+## Docker 启动
 
-## 目录结构
+要求已安装 Docker Desktop，并确保 Docker Engine 正常运行。
 
-```
-.
-├── backend/                  # 后端代码
-│   ├── app/
-│   │   ├── main.py          # 应用入口
-│   │   ├── config.py        # 配置管理
-│   │   ├── database.py      # 数据库连接
-│   │   ├── models/          # 数据模型
-│   │   ├── routers/         # API路由
-│   │   ├── services/        # 业务逻辑
-│   │   │   └── ai/          # AI服务提供商
-│   │   │       ├── deepseek.py
-│   │   │       ├── tongyi.py
-│   │   │       ├── openai.py
-│   │   │       └── provider_manager.py
-│   │   └── __init__.py
-│   ├── data/
-│   │   └── init_mysql.sql   # 数据库初始化脚本
-│   ├── .env                 # 环境配置（需自行创建）
-│   ├── .env.example         # 环境配置示例
-│   └── requirements.txt     # Python依赖
-├── frontend/                # 前端代码
-│   ├── src/
-│   │   ├── api/            # API接口
-│   │   ├── components/     # Vue组件
-│   │   ├── views/          # 页面视图
-│   │   ├── stores/         # Pinia状态管理
-│   │   ├── router/         # 路由配置
-│   │   ├── utils/          # 工具函数
-│   │   ├── types/          # TypeScript类型定义
-│   │   ├── styles/         # 全局样式
-│   │   └── App.vue         # 根组件
-│   ├── vite.config.ts      # Vite配置
-│   └── package.json
-└── README.md
-```
+    docker compose build
+    docker compose up -d
+    docker compose ps
 
-## 快速开始
+本机访问：
 
-### 环境要求
+- Web：http://localhost:8080
+- 后端健康检查：http://localhost:8000/api/health
+- API 文档：http://localhost:8000/docs
 
-- Python 3.8+
-- Node.js 18+
-- MySQL 5.7+
+首次部署或代码更新后执行：
 
-### 后端部署
+    docker compose up -d --build
 
-1. **进入后端目录**
-```bash
-cd backend
-```
+停止服务：
 
-2. **安装依赖**
-```bash
-pip install -r requirements.txt
-```
+    docker compose down
 
-3. **配置环境变量**
+## 外网访问
 
-复制 `.env.example` 为 `.env` 并填写实际配置：
-```bash
-cp .env.example .env
-```
+外网访问需要在部署主机上配置安全的反向代理或内网穿透。Tailscale Funnel 示例：
 
-配置项说明：
-```env
-# 数据库配置
-USE_MYSQL=true
-MYSQL_HOST=127.0.0.1
-MYSQL_PORT=3306
-MYSQL_USER=root
-MYSQL_PASSWORD=your_password
-MYSQL_DATABASE=ai_assistant
+    tailscale funnel --bg 8080
+    tailscale funnel status
 
-# JWT密钥
-SECRET_KEY=your-secret-key-change-in-production
+生产环境建议使用正式域名、HTTPS、访问控制和防火墙规则，不要公开数据库端口。
 
-# AI服务配置（至少配置一个）
-DEEPSEEK_API_KEY=sk-xxx        # DeepSeek API Key
-DASHSCOPE_API_KEY=sk-xxx       # 阿里云通义API Key（图片/语音功能）
-OPENAI_API_KEY=sk-xxx          # OpenAI API Key（可选）
-```
+## 配置说明
 
-4. **初始化数据库**
-```bash
-mysql -u root -p < data/init_mysql.sql
-```
+复制 backend/.env.example 为 backend/.env，并按实际环境填写。
 
-5. **启动后端服务**
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
-```
+常用配置项包括：
 
-后端API文档访问: http://127.0.0.1:8080/docs
+    USE_MYSQL=true
+    MYSQL_HOST=mysql
+    MYSQL_PORT=3306
+    MYSQL_USER=ai_user
+    MYSQL_PASSWORD=请设置强密码
+    MYSQL_DATABASE=ai_assistant
+    SECRET_KEY=请设置随机密钥
+    DEEPSEEK_API_KEY=your_key
+    DASHSCOPE_API_KEY=your_key
+    ZHIPU_API_KEY=your_key
+    OPENAI_API_KEY=your_key
+    RAG_ENABLED=true
+    RAG_TOP_K=5
+    RAG_EMBED_MODEL=BAAI/bge-base-zh-v1.5
 
-### 前端部署
+不要把真实 API Key、数据库密码、手机号或生产数据提交到 Git。
 
-1. **进入前端目录**
-```bash
-cd frontend
-```
+## 本地开发
 
-2. **安装依赖**
-```bash
-npm install
-```
+后端：
 
-3. **启动开发服务器**
-```bash
-npm run dev
-```
+    cd backend
+    python -m venv venv
+    .\venv\Scripts\Activate.ps1
+    pip install -r requirements.txt
+    uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
-前端页面访问: http://localhost:5174
+前端：
 
-4. **构建生产版本**
-```bash
-npm run build
-```
+    cd frontend
+    npm install
+    npm run dev
 
-## API接口
+生产构建：
 
-### 认证接口
-- `POST /api/auth/register` - 用户注册
-- `POST /api/auth/login` - 用户登录
+    cd frontend
+    npm run build
 
-### 会话接口
-- `GET /api/sessions` - 获取会话列表
-- `POST /api/sessions` - 创建新会话
-- `DELETE /api/sessions/{id}` - 删除会话
-- `GET /api/sessions/{id}/messages` - 获取会话消息
+## 知识库维护
 
-### 对话接口
-- `POST /api/chat` - 发送消息（普通）
-- `POST /api/chat/stream` - 发送消息（流式）
-- `POST /api/chat/vision` - 图片识别分析
+知识资料放入 data/knowledge_base/，支持 Markdown、TXT、JSON、JSONL、PDF 和 DOCX。结构化记录建议包含标题、内容、分类、作物、病虫害名称、来源和来源链接。
 
-### 语音接口
-- `POST /api/chat/audio/transcribe` - 语音转文字
-- `POST /api/chat/audio/synthesize` - 文字转语音
+更新知识库或向量索引前，应保留原始资料和来源信息，并对涉及农药、检疫和安全间隔期的内容进行人工复核。
 
-### 文件接口
-- `POST /api/files/upload` - 上传文件
-- `GET /api/files/{filename}` - 获取文件
-- `DELETE /api/files/{filename}` - 删除文件
+## 语音识别说明
 
-## 数据库模型
+流程为：浏览器获取麦克风权限 → 录音 → 后端 /api/chat/audio/transcribe → 语音模型识别 → 文字回填输入框。
 
-### users 用户表
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| id | VARCHAR(36) | 主键 UUID |
-| username | VARCHAR(50) | 用户名（唯一）|
-| password_hash | VARCHAR(255) | 密码哈希 |
-| created_at | DATETIME | 创建时间 |
-| updated_at | DATETIME | 更新时间 |
+如果提示识别失败，请检查：
 
-### chat_sessions 会话表
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| id | VARCHAR(36) | 主键 UUID |
-| user_id | VARCHAR(36) | 用户ID（外键）|
-| title | VARCHAR(200) | 会话标题 |
-| created_at | DATETIME | 创建时间 |
-| updated_at | DATETIME | 更新时间 |
+1. 浏览器是否允许当前 HTTPS 域名访问麦克风；
+2. 是否使用 Chrome 或 Edge；
+3. DASHSCOPE_API_KEY 是否有效并已加载到后端容器；
+4. 后端健康检查和 Docker 日志是否正常。
 
-### messages 消息表
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| id | VARCHAR(36) | 主键 UUID |
-| session_id | VARCHAR(36) | 会话ID（外键）|
-| role | VARCHAR(20) | 角色（user/assistant）|
-| content | TEXT | 消息内容 |
-| reasoning_content | TEXT | 推理过程 |
-| created_at | DATETIME | 创建时间 |
+## 使用边界
 
-## AI服务提供商
+系统输出属于农业生产辅助建议，不等同于最终诊断或用药处方。遇到大面积暴发、疑似检疫性病害、用药安全风险或重大经济损失时，应联系当地植保植检机构或农技人员确认。
 
-系统支持多个AI服务提供商，可在设置中切换：
+## 测试与检查
 
-| 提供商 | 功能 | 配置项 |
-|--------|------|--------|
-| DeepSeek | 文本对话 | DEEPSEEK_API_KEY |
-| 通义万象 | 图片识别、语音交互 | DASHSCOPE_API_KEY |
-| OpenAI | 文本对话 | OPENAI_API_KEY |
+    py -3 -m compileall -q backend/app
+    docker compose ps
+    docker compose logs --tail=100 backend
 
-系统具备自动降级机制，当首选服务商不可用时自动切换到备用服务。
+前端主要入口包括：/、/diagnosis、/knowledge、/cases、/history、/favorites、/feedback、/notifications、/privacy、/settings 和 /admin。
 
-## 注意事项
+## 许可证
 
-1. **生产环境配置**：请务必修改 `SECRET_KEY` 为强随机密钥
-2. **API费用**：各AI服务提供商按调用量计费，请注意用量监控
-3. **文件存储**：上传文件存储在 `backend/uploads/` 目录，请确保磁盘空间充足
-4. **数据库降级**：未配置MySQL时，系统自动使用SQLite作为降级方案
+MIT License。使用第三方农业资料、模型和数据集时，应遵守其授权协议并保留来源说明。
 
-## License
-
-MIT License
