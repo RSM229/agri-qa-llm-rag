@@ -8,6 +8,12 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: () => import('@/views/LoginView.vue'),
+      meta: { guest: true },
+    },
+    {
+      path: '/privacy',
+      name: 'privacy',
+      component: () => import('@/views/PrivacyView.vue'),
     },
     {
       path: '/',
@@ -15,26 +21,94 @@ const router = createRouter({
       component: () => import('@/views/ChatView.vue'),
       meta: { requiresAuth: true },
     },
+    {
+      path: '/diagnosis',
+      name: 'diagnosis',
+      component: () => import('@/views/DiagnosisView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/knowledge',
+      name: 'knowledge',
+      component: () => import('@/views/KnowledgeView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/knowledge/:id',
+      name: 'knowledge-detail',
+      component: () => import('@/views/KnowledgeDetailView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/cases',
+      name: 'cases',
+      component: () => import('@/views/CasesView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/feedback',
+      name: 'feedback',
+      component: () => import('@/views/FeedbackView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/notifications',
+      name: 'notifications',
+      component: () => import('@/views/NotificationsView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/expert',
+      name: 'expert',
+      component: () => import('@/views/ExpertView.vue'),
+      meta: { requiresAuth: true, requiresExpert: true },
+    },
+    {
+      path: '/history',
+      name: 'history',
+      component: () => import('@/views/HistoryView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/favorites',
+      name: 'favorites',
+      component: () => import('@/views/FavoritesView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/settings',
+      name: 'settings',
+      component: () => import('@/views/SettingsView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
+      path: '/admin',
+      name: 'admin',
+      component: () => import('@/views/AdminView.vue'),
+      meta: { requiresAuth: true, requiresAdmin: true },
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      component: () => import('@/views/NotFoundView.vue'),
+    },
   ],
 })
 
 router.beforeEach(async (to, _from, next) => {
   const authStore = useAuthStore()
-  
+
+  // 需要登录的页面
   if (to.meta.requiresAuth) {
-    if (!authStore.isLoggedIn()) {
+    if (!authStore.isLoggedIn) {
       next('/login')
       return
     }
-    
-    // 验证 token 是否有效
+
+    // 验证 token 有效性
     try {
-      const response = await fetch('/api/sessions', {
-        headers: {
-          'Authorization': `Bearer ${authStore.token}`,
-        },
-      })
-      if (!response.ok) {
+      const valid = await authStore.fetchUser()
+      if (!valid) {
         authStore.logout()
         next('/login')
         return
@@ -44,9 +118,31 @@ router.beforeEach(async (to, _from, next) => {
       next('/login')
       return
     }
+
+    if (to.meta.requiresExpert && !authStore.isExpert) {
+      ElMessage.error('需要专家权限')
+      next('/')
+      return
+    }
+
+    // 检查管理员权限
+    if (to.meta.requiresAdmin && !authStore.isAdmin) {
+      ElMessage.error('需要管理员权限')
+      next('/')
+      return
+    }
   }
-  
+
+  // 已登录用户访问登录页重定向
+  if (to.meta.guest && authStore.isLoggedIn) {
+    next('/')
+    return
+  }
+
   next()
 })
+
+// 需要导入 ElMessage
+import { ElMessage } from 'element-plus'
 
 export default router

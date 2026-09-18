@@ -1,26 +1,29 @@
 <template>
   <div class="chat-input">
+    <!-- 语音录制指示器 -->
     <div v-if="isRecording" class="recording-indicator">
       <div class="recording-wave">
         <span v-for="i in 5" :key="i" class="wave-bar" :class="'bar-' + i"></span>
       </div>
       <span class="recording-text">
-        正在聆听...
+        {{ transcribing ? '正在识别录音...' : '正在录音...' }}
         <span v-if="interimText" class="interim">{{ interimText }}</span>
       </span>
       <el-button type="danger" size="small" text @click="stopRecording">停止</el-button>
     </div>
 
+    <!-- 文字输入区域 -->
     <el-input
       v-model="inputText"
       type="textarea"
-      :rows="2"
-      :placeholder="isRecording ? '请使用语音输入...' : '输入您的问题或点击下方按钮使用语音/图片...'"
+      :rows="1"
+      :placeholder="isRecording ? '请使用语音输入...' : '输入您的问题，或点击下方按钮使用语音/图片...'"
       class="input-area"
       :disabled="isRecording"
-      @keyup.enter="handleSend"
+      @keydown.enter.exact.prevent="handleSend"
     />
 
+    <!-- 图片预览 -->
     <div v-if="previewImages.length > 0" class="image-preview">
       <div v-for="(img, index) in previewImages" :key="index" class="preview-item">
         <img :src="img" alt="预览" />
@@ -34,36 +37,58 @@
       </div>
     </div>
 
+    <!-- 底部操作栏 -->
     <div class="input-actions">
-      <el-tooltip content="上传图片识别病虫害" placement="top">
-        <el-button type="text" class="action-btn" @click="triggerImageUpload">
-          <el-icon><Picture /></el-icon>
-        </el-button>
-      </el-tooltip>
+      <div class="action-group">
+        <!-- 语音输入 -->
+        <el-dropdown trigger="click" @command="handleDialectCommand">
+          <button
+            class="action-btn-big voice-btn"
+            :class="{ recording: isRecording }"
+            @click="isRecording ? stopRecording() : startRecording()"
+          >
+            <el-icon class="action-icon"><Microphone /></el-icon>
+            <span class="action-label">{{ isRecording ? '停止' : '语音' }}</span>
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="zh-CN">普通话</el-dropdown-item>
+              <el-dropdown-item command="yue">粤语</el-dropdown-item>
+              <el-dropdown-item command="hakka">客家话</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
 
-      <el-tooltip :content="isRecording ? '点击停止录音' : '点击开始语音输入'" placement="top">
+        <!-- 拍照/上传图片 -->
+        <button class="action-btn-big" @click="triggerImageUpload">
+          <el-icon class="action-icon"><Camera /></el-icon>
+          <span class="action-label">拍照</span>
+        </button>
+
+        <!-- 诊断模式 -->
         <el-button
           type="text"
-          class="action-btn"
-          :class="{ recording: isRecording }"
-          @click="toggleRecording"
+          class="action-btn-big"
+          @click="toggleDiagnosisMode"
         >
-          <el-icon><Microphone /></el-icon>
+          <el-icon class="action-icon"><FirstAidKit /></el-icon>
+          <span class="action-label">诊断</span>
         </el-button>
-      </el-tooltip>
+      </div>
 
-      <el-tooltip content="清空输入" placement="top" v-if="inputText || previewImages.length">
-        <el-button type="text" class="action-btn clear-btn" @click="clearInput">
-          <el-icon><Delete /></el-icon>
-        </el-button>
-      </el-tooltip>
-
-      <el-button type="primary" :disabled="!canSend || isRecording" @click="handleSend" size="default">
-        <el-icon><ArrowRight /></el-icon>
+      <!-- 发送按钮 -->
+      <el-button
+        type="primary"
+        size="large"
+        :disabled="!canSend || isRecording"
+        @click="handleSend"
+        class="send-btn"
+      >
         发送
       </el-button>
     </div>
 
+    <!-- 隐藏的文件输入 -->
     <input
       ref="imageInput"
       type="file"
@@ -77,37 +102,48 @@
 
 <script setup lang="ts">
 import { ref, computed, onUnmounted } from 'vue'
-import { Picture, Microphone, ArrowRight, Close, Delete, Loading } from '@element-plus/icons-vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useChatStore } from '@/stores/chat'
-import { analyzeImage } from '@/api/chat'
+import { chatApi } from '@/api'
 import { compressImage } from '@/utils/imageCompress'
+import { Close, Loading, Microphone, Camera, FirstAidKit } from '@element-plus/icons-vue'
 
 const props = defineProps<{
-  sessionId: string
+  sessionId: string | null
+  isDiagnosisMode?: boolean
 }>()
 
+const router = useRouter()
 const chatStore = useChatStore()
 const inputText = ref('')
 const previewImages = ref<string[]>([])
 const analyzingImage = ref<number>(-1)
 const isRecording = ref(false)
+const transcribing = ref(false)
 const interimText = ref('')
 const imageInput = ref<HTMLInputElement | null>(null)
-
-// Web Speech API
-const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-let recognition: any = null
-let shouldRestart = false
-let isManualStop = false
+const currentDialect = ref('zh-CN')
 
 const canSend = computed(() => {
   return inputText.value.trim().length > 0 || previewImages.value.length > 0
 })
 
-const clearInput = () => {
-  inputText.value = ''
-  previewImages.value = []
+// Web Speech API
+const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+let recognition: any = null
+let mediaRecorder: MediaRecorder | null = null
+let mediaStream: MediaStream | null = null
+let audioChunks: Blob[] = []
+let shouldRestart = false
+let isManualStop = false
+
+const handleDialectCommand = (command: string) => {
+  currentDialect.value = command
+  if (isRecording.value) {
+    stopRecording()
+    setTimeout(() => startRecording(), 200)
+  }
 }
 
 const handleSend = async () => {
@@ -115,35 +151,43 @@ const handleSend = async () => {
 
   const content = inputText.value.trim()
 
+  // 如果有图片，先上传并分析
   if (previewImages.value.length > 0) {
     for (let i = 0; i < previewImages.value.length; i++) {
       const img = previewImages.value[i]
       const base64 = img.split(',')[1]
       analyzingImage.value = i
       try {
-        const result = await analyzeImage(props.sessionId!, base64)
-        console.log(`图片${i} 分析结果:`, result)
-        if (result.success && result.content) {
-          chatStore.sendMessageStreamFn(props.sessionId!, result.content)
-        } else {
-          const errMsg = result.error ? `（${result.error}）` : ''
-          ElMessage.warning(`图片识别失败${errMsg}，已发送图片描述`)
-          chatStore.sendMessageStreamFn(props.sessionId!, '我上传了一张图片，请帮我分析图片中的作物情况。')
-        }
+        await chatStore.sendVisionMessage(
+          props.sessionId,
+          new File([base64ToBlob(base64)], `image_${i}.jpg`, { type: 'image/jpeg' }),
+          '请分析这张农作物图片',
+        )
       } catch (e) {
         console.error(`图片${i}识别异常:`, e)
-        ElMessage.error('图片识别请求异常，已发送图片描述')
-        chatStore.sendMessageStreamFn(props.sessionId!, '我上传了一张图片，请帮我分析。')
+        ElMessage.error('图片识别请求异常')
       }
       analyzingImage.value = -1
     }
     previewImages.value = []
+    return
   }
 
+  // 发送文字内容
   if (content) {
-    chatStore.sendMessageStreamFn(props.sessionId!, content)
+    chatStore.sendMessageStream(props.sessionId!, content)
     inputText.value = ''
   }
+}
+
+const base64ToBlob = (base64: string) => {
+  const byteCharacters = atob(base64)
+  const byteNumbers = new Array(byteCharacters.length)
+  for (let i = 0; i < byteCharacters.length; i++) {
+    byteNumbers[i] = byteCharacters.charCodeAt(i)
+  }
+  const byteArray = new Uint8Array(byteNumbers)
+  return new Blob([byteArray], { type: 'image/jpeg' })
 }
 
 const triggerImageUpload = () => {
@@ -180,16 +224,34 @@ const handleImageSelect = async (event: Event) => {
   target.value = ''
 }
 
-const toggleRecording = () => {
-  if (isRecording.value) {
-    stopRecording()
-  } else {
-    startRecording()
-  }
-}
-
-const startRecording = () => {
+const startRecording = async () => {
   if (isRecording.value) return
+
+  // 普通话优先使用浏览器实时识别，避免服务端 ASR 网络或 API 配置异常导致不可用。
+  // 粤语、客家话仍提交服务端模型识别。
+  const useBrowserRecognition = currentDialect.value === 'zh-CN' && !!SpeechRecognition
+  if (!useBrowserRecognition && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm'
+      mediaRecorder = new MediaRecorder(mediaStream, { mimeType })
+      audioChunks = []
+      mediaRecorder.ondataavailable = event => { if (event.data.size) audioChunks.push(event.data) }
+      mediaRecorder.onstop = transcribeRecording
+      mediaRecorder.start()
+      isRecording.value = true
+      interimText.value = currentDialect.value === 'yue' ? '粤语模式' : currentDialect.value === 'hakka' ? '客家话模式' : '普通话模式'
+      return
+    } catch (error) {
+      console.warn('录音初始化失败，尝试浏览器语音识别:', error)
+      mediaStream?.getTracks().forEach(track => track.stop())
+      mediaStream = null
+      if ((error as DOMException)?.name === 'NotAllowedError') {
+        ElMessage.error('麦克风权限被拒绝，请在浏览器设置中允许访问麦克风')
+        return
+      }
+    }
+  }
 
   if (!SpeechRecognition) {
     ElMessage.warning('当前浏览器不支持语音识别，请使用 Chrome 或 Edge 浏览器')
@@ -201,7 +263,7 @@ const startRecording = () => {
 
   if (!recognition) {
     recognition = new SpeechRecognition()
-    recognition.lang = 'zh-CN'
+    recognition.lang = currentDialect.value
     recognition.continuous = true
     recognition.interimResults = true
     recognition.maxAlternatives = 1
@@ -236,9 +298,9 @@ const startRecording = () => {
         isRecording.value = false
         interimText.value = ''
       } else if (event.error === 'no-speech') {
-        // No speech detected, will auto-restart via onend
+        // 无语音检测，将通过 onend 自动重启
       } else if (event.error === 'aborted') {
-        // Normal stop, do not restart
+        // 正常停止，不重启
       } else {
         ElMessage.error('语音识别出错，请重试')
         shouldRestart = false
@@ -263,6 +325,7 @@ const startRecording = () => {
   }
 
   try {
+    recognition.lang = currentDialect.value
     recognition.start()
   } catch (e) {
     console.error('启动语音识别失败:', e)
@@ -273,6 +336,13 @@ const startRecording = () => {
 
 const stopRecording = () => {
   if (!isRecording.value) return
+
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop()
+    isRecording.value = false
+    interimText.value = ''
+    return
+  }
 
   isManualStop = true
   shouldRestart = false
@@ -289,6 +359,40 @@ const stopRecording = () => {
   interimText.value = ''
 }
 
+const transcribeRecording = async () => {
+  const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' })
+  mediaStream?.getTracks().forEach(track => track.stop())
+  mediaStream = null
+  mediaRecorder = null
+  audioChunks = []
+  if (!blob.size) return
+  transcribing.value = true
+  try {
+    const extension = blob.type.includes('ogg') ? 'ogg' : 'webm'
+    const result = await chatApi.transcribeAudio(
+      new File([blob], `recording.${extension}`, { type: blob.type }),
+      undefined,
+      undefined,
+      currentDialect.value === 'zh-CN' ? '' : currentDialect.value,
+    )
+    if (result.text && !result.text.includes('暂不可用')) {
+      inputText.value = `${inputText.value}${inputText.value ? ' ' : ''}${result.text}`.trim()
+      ElMessage.success('语音识别完成，请确认文字后发送')
+    } else {
+      ElMessage.warning(result.text || '未识别到有效语音')
+    }
+  } catch (error) {
+    console.error('服务端语音识别失败:', error)
+    ElMessage.error('语音识别失败，请重试或使用文字输入')
+  } finally {
+    transcribing.value = false
+  }
+}
+
+const toggleDiagnosisMode = () => {
+  router.push('/diagnosis')
+}
+
 onUnmounted(() => {
   if (recognition && isRecording.value) {
     isManualStop = true
@@ -297,14 +401,17 @@ onUnmounted(() => {
       recognition.abort()
     } catch {}
   }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop()
+  mediaStream?.getTracks().forEach(track => track.stop())
 })
 </script>
 
 <style scoped>
 .chat-input {
   background: #fff;
-  padding: 16px 24px;
+  padding: 14px 20px;
   border-top: 1px solid #e8e8e8;
+  flex-shrink: 0;
 }
 
 .recording-indicator {
@@ -331,7 +438,6 @@ onUnmounted(() => {
   border-radius: 2px;
   animation: wave 1s ease-in-out infinite;
 }
-
 .wave-bar.bar-1 { animation-delay: 0s; }
 .wave-bar.bar-2 { animation-delay: 0.1s; }
 .wave-bar.bar-3 { animation-delay: 0.2s; }
@@ -351,16 +457,14 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
 .recording-text .interim {
   color: #991b1b;
   font-weight: 500;
   margin-left: 6px;
 }
 
-.input-area {
-  margin-bottom: 12px;
-}
+.input-area { margin-bottom: 12px; }
+.input-area :deep(.el-textarea__inner) { min-height: 42px !important; }
 
 .image-preview {
   display: flex;
@@ -377,84 +481,56 @@ onUnmounted(() => {
   overflow: hidden;
   border: 1px solid #e8e8e8;
 }
-
-.preview-item img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
+.preview-item img { width: 100%; height: 100%; object-fit: cover; }
 .preview-item .el-button {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  padding: 0;
-  width: 20px;
-  height: 20px;
-  background: rgba(0, 0, 0, 0.5);
-  border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  position: absolute; top: 4px; right: 4px; padding: 0;
+  width: 20px; height: 20px;
+  background: rgba(0, 0, 0, 0.5); border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
 }
 
 .analyzing-overlay {
-  position: absolute;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  font-size: 11px;
+  position: absolute; inset: 0;
+  background: rgba(0, 0, 0, 0.6); color: #fff;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; font-size: 11px;
 }
-
-.spinning {
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
+.spinning { animation: spin 1s linear infinite; }
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
 .input-actions {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: 10px;
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
 }
+.action-group { display: flex; gap: 8px; }
 
-.action-btn {
-  color: #999;
-  transition: all 0.3s;
+.action-btn-big {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 14px; border: 1px solid #e0e0e0; border-radius: 20px;
+  background: #fff; cursor: pointer; transition: all 0.2s;
+  font-size: 14px; color: #666;
 }
-
-.action-btn:hover {
-  color: #10b981;
-}
-
-.action-btn.recording {
-  color: #ef4444;
+.action-btn-big:hover { border-color: var(--ag-primary); color: var(--ag-primary); background: var(--ag-primary-bg); }
+.action-btn-big.recording {
+  border-color: #ef4444; color: #ef4444; background: #fef2f2;
   animation: pulse 1s infinite;
 }
+.action-icon { font-size: 18px; }
+.action-label { font-size: 13px; font-weight: 500; }
+
+.send-btn { height: 40px; padding: 0 24px; font-size: 15px; border-radius: 20px; }
 
 @keyframes pulse {
-  0%, 100% {
-    transform: scale(1);
-  }
-  50% {
-    transform: scale(1.15);
-  }
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.15); }
 }
 
-.clear-btn:hover {
-  color: #f59e0b !important;
-}
+.hidden-input { display: none; }
 
-.hidden-input {
-  display: none;
+@media (max-width: 600px) {
+  .chat-input { padding: 10px 12px; }
+  .input-area { margin-bottom: 8px; }
+  .action-btn-big { padding: 6px 10px; font-size: 13px; }
+  .action-icon { font-size: 16px; }
+  .send-btn { height: 36px; padding: 0 18px; font-size: 14px; }
 }
 </style>

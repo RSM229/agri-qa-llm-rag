@@ -1,18 +1,32 @@
 import json
-import os
+import logging
 import uuid
-from typing import Annotated
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from typing import Annotated, List, Optional, AsyncGenerator
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.routers.auth import get_current_user
+from app.routers.auth import get_current_active_user, require_phone_verified
 from app.config import settings
 from app.services.storage_service import StorageService
-from app.services.ai.provider_manager import stream_chat, get_vision_provider, get_voice_provider, get_provider
+from app.services.ai.manager import stream_chat, get_provider, get_vision_provider, get_voice_provider
+from app.services.ai.diagnosis import assess_diagnosis, generate_diagnosis
+from app.services.ai.local_image import check_image_quality, confidence_level
+from app.services.rag import (
+    retrieve,
+    retrieve_with_details,
+    build_rag_system_prompt,
+    build_diagnosis_prompt,
+    should_retrieve,
+    extract_entities,
+)
+from app.services.rag.ingest import KnowledgeImporter
+from app.utils import to_iso
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+logger = logging.getLogger(__name__)
 
 
 class ChatMessage(BaseModel):
@@ -26,12 +40,14 @@ class StreamChatRequest(BaseModel):
     text_provider: str = "deepseek"
     model: str = ""
     temperature: float = 0.7
+    max_tokens: Optional[int] = None
+    use_rag: bool = True
 
 
 class VisionRequest(BaseModel):
     session_id: str
     image_base64: str
-    prompt: str = "描述这张图片"
+    prompt: str = "请识别图片中的农作物病虫害，并给出防治建议"
     vision_provider: str = "tongyi"
 
 
@@ -40,8 +56,131 @@ class SynthesizeRequest(BaseModel):
     voice_provider: str = "tongyi"
 
 
+class DiagnosisRequest(BaseModel):
+    session_id: str
+    crop: str
+    symptoms: str
+    conditions: str = ""
+    medications: str = ""
+    images: List[str] = []
+
+
+class MultiTurnRequest(BaseModel):
+    # 当前诊断记录已经包含 session_id；兼容小程序只提交 user_response。
+    session_id: str = ""
+    user_response: str = ""
+    skip: bool = False
+
+
+def _rag_retrieve(query: str, crop: str = "", pest_disease: str = "") -> tuple:
+    """RAG 检索,返回 (system_prompt, docs, citations)。未启用或无结果时返回 (None, [], [])。"""
+    if not settings.RAG_ENABLED:
+        return None, [], []
+
+    try:
+        if not should_retrieve(query):
+            return None, [], []
+
+        # 构建过滤条件
+        filter_metadata = {}
+        if crop:
+            filter_metadata["crop"] = crop
+        if pest_disease:
+            filter_metadata["pest_disease"] = pest_disease
+
+        docs = retrieve_with_details(
+            query,
+            top_k=settings.RAG_TOP_K,
+            initial_k=max(settings.RAG_TOP_K * 4, 20),
+            filter_metadata=filter_metadata if filter_metadata else None,
+            rerank=True,
+        )
+        # 过滤低相关度噪声
+        docs = [d for d in docs if d.get("score", 0) >= settings.RAG_MIN_SCORE]
+        if not docs:
+            return None, [], []
+
+        citations = [
+            {
+                "index": i + 1,
+                "id": d.get("id", ""),
+                "title": d.get("title") or d.get("source") or f"知识片段{i + 1}",
+                "source": d.get("source", ""),
+                "crop": d.get("crop", ""),
+                "pest_disease": d.get("pest_disease", ""),
+                "score": d.get("score", 0),
+                "text": d.get("text", ""),
+            }
+            for i, d in enumerate(docs)
+        ]
+        return build_rag_system_prompt(docs), docs, citations
+    except Exception as e:
+        logger.exception("RAG retrieve failed")
+        return None, [], []
+
+
+@router.post("/search")
+def rag_search(
+    request: ChatMessage,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)] = None,
+):
+    """RAG 检索诊断接口:返回与问题最相关的知识片段"""
+    if not settings.RAG_ENABLED:
+        return {"success": True, "enabled": False, "results": []}
+
+    try:
+        # 提取实体用于过滤
+        entities = extract_entities(request.content)
+        filter_metadata = {}
+        if entities["crops"]:
+            filter_metadata["crop"] = entities["crops"][0]
+
+        docs = retrieve(request.content, top_k=settings.RAG_TOP_K, filter_metadata=filter_metadata if filter_metadata else None)
+        results = [
+            {"text": d["text"], "source": d["source"], "type": d["type"], "score": d["score"], "metadata": d.get("metadata", {})}
+            for d in docs
+        ]
+        return {"success": True, "enabled": True, "results": results, "entities": entities}
+    except Exception as e:
+        return {"success": False, "enabled": True, "error": str(e), "results": []}
+
+
+@router.get("/diagnosis")
+def list_my_diagnoses(
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    status: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 50,
+):
+    """返回当前用户的诊断历史。"""
+    storage = StorageService(db)
+    diagnoses = storage.get_diagnoses(
+        status=status, user_id=current_user["id"], skip=skip, limit=min(limit, 100)
+    )
+    return [
+        {
+            "id": d.id, "session_id": d.session_id, "crop": d.crop,
+            "symptoms": d.symptoms or [], "images": d.images or [],
+            "image_analysis": d.image_analysis or {},
+            "candidate_diseases": d.candidate_diseases or [],
+            "final_diagnosis": d.final_diagnosis, "confidence": d.confidence,
+            "treatment_advice": d.treatment_advice,
+            "prevention_advice": d.prevention_advice, "status": d.status,
+            "expert_reviewed": d.expert_reviewed, "expert_notes": d.expert_notes,
+            "created_at": to_iso(d.created_at), "updated_at": to_iso(d.updated_at),
+        }
+        for d in diagnoses
+    ]
+
+
 @router.post("", response_model=dict)
-def send_message(message: ChatMessage, current_user: Annotated[dict, Depends(get_current_user)], db: Annotated[Session, Depends(get_db)]):
+def send_message(
+    message: ChatMessage,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
+):
     storage = StorageService(db)
 
     session = storage.get_session(message.session_id)
@@ -53,19 +192,46 @@ def send_message(message: ChatMessage, current_user: Annotated[dict, Depends(get
     messages = storage.get_messages(message.session_id, limit=100)
     message_history = [{"role": m.role, "content": m.content} for m in messages]
 
-    from app.services.ai.deepseek import call_deepseek
+    # RAG 检索
+    rag_prompt, retrieved_docs, citations = _rag_retrieve(message.content)
+
+    # 调用 AI
     try:
-        ai_response = call_deepseek(message_history)
-        storage.add_message(message.session_id, "assistant", ai_response)
-        return {"success": True, "content": ai_response}
+        provider = get_provider()
+        ai_response = provider.chat(message_history, system_prompt=rag_prompt)
+        metadata = {}
+        if retrieved_docs:
+            metadata["retrieved_sources"] = [d["source"] for d in retrieved_docs]
+            metadata["citations"] = citations
+        storage.add_message(message.session_id, "assistant", ai_response, metadata=metadata)
+        return {
+            "success": True,
+            "content": ai_response,
+            "sources": [d["source"] for d in retrieved_docs] if retrieved_docs else [],
+            "citations": citations,
+        }
     except Exception as e:
+        logger.warning("AI provider failed: %s", e)
         fallback_response = "抱歉，AI服务暂时不可用，请稍后重试。"
-        storage.add_message(message.session_id, "assistant", fallback_response)
-        return {"success": True, "content": fallback_response}
+        metadata = {}
+        if retrieved_docs:
+            metadata["retrieved_sources"] = [d["source"] for d in retrieved_docs]
+            metadata["citations"] = citations
+        storage.add_message(message.session_id, "assistant", fallback_response, metadata=metadata)
+        return {
+            "success": True,
+            "content": fallback_response,
+            "sources": [d["source"] for d in retrieved_docs] if retrieved_docs else [],
+            "citations": citations,
+        }
 
 
 @router.post("/stream")
-async def stream_message(request: StreamChatRequest, current_user: Annotated[dict, Depends(get_current_user)], db: Annotated[Session, Depends(get_db)]):
+async def stream_message(
+    request: StreamChatRequest,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
+):
     storage = StorageService(db)
 
     session = storage.get_session(request.session_id)
@@ -77,36 +243,52 @@ async def stream_message(request: StreamChatRequest, current_user: Annotated[dic
     messages = storage.get_messages(request.session_id, limit=100)
     message_history = [{"role": m.role, "content": m.content} for m in messages]
 
+    # RAG 检索
+    rag_prompt, retrieved_docs, citations = None, [], []
+    if request.use_rag:
+        rag_prompt, retrieved_docs, citations = _rag_retrieve(request.content)
+
     message_id = str(uuid.uuid4())
     full_content = ""
     full_reasoning = ""
 
-    def event_generator():
+    async def event_generator():
         nonlocal full_content, full_reasoning
         try:
-            for chunk in stream_chat(
+            # 发送检索到的来源信息(含可追溯引用)
+            if retrieved_docs:
+                yield f"data: {json.dumps({'type': 'sources', 'sources': [d['source'] for d in retrieved_docs], 'citations': citations}, ensure_ascii=False)}\n\n"
+
+            async for chunk in stream_chat(
                 message_history,
                 text_provider=request.text_provider,
                 model=request.model or None,
+                system_prompt=rag_prompt,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
             ):
-                if chunk == "[DONE]":
+                if chunk.get("type") == "done":
+                    meta = {}
+                    if retrieved_docs:
+                        meta["retrieved_sources"] = [d["source"] for d in retrieved_docs]
+                        meta["citations"] = citations
                     storage.add_message(
                         request.session_id,
                         "assistant",
                         full_content,
                         reasoning_content=full_reasoning,
+                        metadata=meta
                     )
-                    yield f"data: {json.dumps({'type': 'done', 'message_id': message_id})}\n\n"
+                    yield f"data: {json.dumps({'type': 'done', 'message_id': message_id}, ensure_ascii=False)}\n\n"
                     break
-                try:
-                    data = json.loads(chunk)
-                    content = data.get("content", "")
-                    reasoning = data.get("reasoning_content", "")
-                    full_content += content
-                    full_reasoning += reasoning
-                    yield f"data: {json.dumps({'type': 'message', 'content': content, 'reasoning_content': reasoning})}\n\n"
-                except json.JSONDecodeError:
-                    continue
+
+                content = chunk.get("content", "")
+                reasoning = chunk.get("reasoning_content", "")
+                full_content += content
+                full_reasoning += reasoning
+
+                yield f"data: {json.dumps({'type': 'message', 'content': content, 'reasoning_content': reasoning})}\n\n"
+
         except Exception as e:
             error_content = f"对话错误: {str(e)}"
             storage.add_message(request.session_id, "assistant", error_content)
@@ -125,44 +307,214 @@ async def stream_message(request: StreamChatRequest, current_user: Annotated[dic
 
 
 @router.post("/vision")
-def vision_analysis(request: VisionRequest, current_user: Annotated[dict, Depends(get_current_user)], db: Annotated[Session, Depends(get_db)]):
+def vision_analysis(
+    request: VisionRequest,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
+):
     storage = StorageService(db)
 
     session = storage.get_session(request.session_id)
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    storage.add_message(request.session_id, "user", f"[图片] {request.prompt}")
+    # 保存用户消息（包含图片）
+    storage.add_message(
+        request.session_id,
+        "user",
+        f"[图片] {request.prompt}",
+        message_type="image",
+        images=[request.image_base64]
+    )
+
+    # 1) 图片质量检测
+    quality = check_image_quality(request.image_base64)
 
     result = ""
+    image_analysis = {}
+    crop = ""
+    disease = ""
+    confidence = 0.0
 
+    # 2) 云端视觉模型
     if settings.DASHSCOPE_API_KEY:
-        provider = get_vision_provider(request.vision_provider)
-        result = provider.vision(request.image_base64, request.prompt)
-
-    if not result:
-        # Fallback: use text AI to respond with a helpful message about the image
         try:
-            from app.services.ai.deepseek import call_deepseek
+            provider = get_vision_provider(request.vision_provider)
+            result = provider.vision(request.image_base64, request.prompt)
+            image_analysis = {"provider": request.vision_provider, "result": result}
+        except Exception as e:
+            print(f"Vision error: {e}")
+
+    # 3) 回退到本地深度集成模型 (YOLO 检测 + MobileNetV3 分类)
+    if not result:
+        try:
+            from app.services.ai.image_diagnosis import (
+                diagnose_image_integrated,
+                summarize_integrated,
+            )
+            diagnosis = diagnose_image_integrated(request.image_base64)
+            if diagnosis.get("success"):
+                crop = diagnosis.get("crop", "")
+                disease = diagnosis.get("disease", "")
+                confidence = float(diagnosis.get("confidence", 0) or 0)
+                image_analysis = {
+                    "provider": "local_yolo_mobilenetv3",
+                    "diagnosis_type": diagnosis.get("diagnosis_type", "global"),
+                    "crop": crop,
+                    "disease": disease,
+                    "confidence": confidence,
+                    "confidence_level": confidence_level(confidence),
+                    "top_k": diagnosis.get("top_k", []),
+                    "yolo": diagnosis.get("yolo", {}),
+                    "regions": diagnosis.get("regions", []),
+                }
+                prompt_text = (
+                    f"用户上传了一张作物图片。本地深度集成视觉模型(YOLO检测+MobileNetV3分类)识别结果："
+                    f"{summarize_integrated(diagnosis)}。"
+                    "请结合农业知识库，给出初步判断、主要依据、防治建议与预防措施，"
+                    "并说明该结果仅为辅助参考。"
+                )
+                from app.services.ai.deepseek import DeepSeekSyncProvider
+                try:
+                    ds = DeepSeekSyncProvider()
+                    result = ds.chat([{"role": "user", "content": prompt_text}])
+                except Exception:
+                    result = ""
+        except Exception as e:
+            print(f"Local image classification error: {e}")
+
+    # 4) 图像 + RAG 知识库融合
+    citations = []
+    if disease or crop:
+        _, _, citations = _rag_retrieve(f"{crop} {disease} 症状 防治", crop=crop)
+
+    # 5) 兜底
+    if not result:
+        try:
+            from app.services.ai.deepseek import DeepSeekSyncProvider
+            ds = DeepSeekSyncProvider()
+            context_hint = ""
+            if citations:
+                context_hint = "\n可参考知识：\n" + "\n".join(
+                    f"[{c['index']}] {c['text'][:200]}" for c in citations
+                )
             fallback_messages = [
-                {"role": "user", "content": f"用户上传了一张图片并询问：{request.prompt}。请作为农业病虫害助手，给出专业的回复，告诉用户你目前无法直接查看图片，请详细描述图片中的作物、叶片、果实等情况，以便给出更准确的诊断和建议。"}
+                {"role": "user", "content": f"用户上传了一张图片并询问：{request.prompt}。请作为 AI赋农（农业病虫害问答与辅助诊断助手），给出专业的回复，告诉用户你目前无法直接查看图片，请详细描述图片中的作物、叶片、果实等情况，以便给出更准确的辅助判断和建议。{context_hint}"}
             ]
-            result = call_deepseek(fallback_messages)
+            result = ds.chat(fallback_messages)
         except Exception:
-            result = "我已收到您发送的图片。由于图片识别服务暂未配置，无法直接分析图片内容。请您描述一下图片中的作物、叶片或果实情况，我会为您提供病虫害诊断和防治建议。"
+            if image_analysis.get("disease"):
+                result = (
+                    f"初步判断：{image_analysis.get('crop','')}{image_analysis.get('disease','')}\n"
+                    f"可信度：{confidence_level(confidence)}（{confidence:.0%}）\n\n"
+                    "该结果仅作为农业生产辅助参考，建议结合实际田间症状进一步确认。"
+                )
+            else:
+                result = (
+                    "我已收到您发送的图片。由于图片识别服务暂未配置，无法直接分析图片内容。"
+                    "请您描述一下图片中的作物、叶片或果实情况，我会为您提供病虫害诊断和防治建议。"
+                )
 
-    storage.add_message(request.session_id, "assistant", result)
+    metadata = {
+        "image_analysis": image_analysis,
+        "quality": quality,
+        "citations": citations,
+        "confidence": confidence,
+        "confidence_level": confidence_level(confidence) if confidence else "",
+    }
+    if citations:
+        metadata["retrieved_sources"] = [c["source"] for c in citations]
 
-    return {"success": True, "content": result}
+    if not quality.get("passed"):
+        result = f"⚠️ 图片质量提示：{quality.get('message')}\n\n{result}"
+
+    storage.add_message(
+        request.session_id,
+        "assistant",
+        result,
+        metadata=metadata,
+    )
+
+    return {
+        "success": True,
+        "content": result,
+        "image_analysis": image_analysis,
+        "quality": quality,
+        "citations": citations,
+        "confidence": confidence,
+        "confidence_level": confidence_level(confidence) if confidence else "",
+    }
+
+
+@router.post("/vision/upload")
+async def vision_upload(
+    session_id: str = Form(...),
+    prompt: str = Form("请识别图片中的农作物病虫害，并给出防治建议"),
+    vision_provider: str = Form("tongyi"),
+    file: UploadFile = File(...),
+    current_user: Annotated[dict, Depends(require_phone_verified)] = None,
+    db: Annotated[Session, Depends(get_db)] = None
+):
+    """上传图片文件进行分析"""
+    import base64
+
+    storage = StorageService(db)
+    session = storage.get_session(session_id)
+    if not session or session.user_id != current_user["id"]:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # 读取并编码图片
+    image_bytes = await file.read()
+    if len(image_bytes) > settings.MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail=f"File too large. Max size: {settings.MAX_FILE_SIZE} bytes")
+    allowed_types = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+    if file.content_type and file.content_type not in allowed_types:
+        raise HTTPException(status_code=415, detail="仅支持 JPG、PNG、WEBP 或 GIF 图片")
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="图片内容为空")
+    image_base64 = base64.b64encode(image_bytes).decode('utf-8')
+
+    # 保存原始图片，保证诊断历史和案例中的图片链接可复用
+    import os
+    file_ext = os.path.splitext(file.filename or "image.jpg")[1].lower()
+    if file_ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        file_ext = ".jpg"
+    filename = f"{uuid.uuid4()}{file_ext}"
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    saved_path = os.path.join(settings.UPLOAD_DIR, filename)
+    with open(saved_path, "wb") as output:
+        output.write(image_bytes)
+
+    storage.create_file_meta(
+        user_id=current_user["id"],
+        session_id=session_id,
+        filename=filename,
+        original_name=file.filename,
+        file_type=file.content_type,
+        file_size=str(len(image_bytes)),
+        file_path=saved_path
+    )
+
+    # 调用视觉分析
+    request = VisionRequest(
+        session_id=session_id,
+        image_base64=image_base64,
+        prompt=prompt,
+        vision_provider=vision_provider
+    )
+    result = vision_analysis(request, current_user, db)
+    result["file_url"] = f"/api/files/{filename}"
+    return result
 
 
 @router.post("/audio/transcribe")
-def transcribe_audio(
-    current_user: Annotated[dict, Depends(get_current_user)],
-    db: Annotated[Session, Depends(get_db)],
-    session_id: str = "",
-    voice_provider: str = "tongyi",
+async def transcribe_audio(
+    session_id: str = Form(""),
+    voice_provider: str = Form("tongyi"),
+    dialect: str = Form(""),
     file: UploadFile = File(...),
+    current_user: Annotated[dict, Depends(require_phone_verified)] = None,
+    db: Annotated[Session, Depends(get_db)] = None
 ):
     storage = StorageService(db)
 
@@ -171,18 +523,31 @@ def transcribe_audio(
         if not session or session.user_id != current_user["id"]:
             raise HTTPException(status_code=404, detail="Session not found")
 
-    audio_bytes = file.file.read()
+    audio_bytes = await file.read()
     text = ""
 
-    if settings.DASHSCOPE_API_KEY:
-        provider = get_voice_provider(voice_provider)
-        text = provider.speech_to_text(audio_bytes)
+    # 方言识别
+    if dialect in ("yue", "hakka") and audio_bytes:
+        try:
+            from app.services.ai.local_asr import LocalASRProvider
+            local_asr = LocalASRProvider()
+            text = local_asr.recognize(audio_bytes, dialect=dialect)
+        except Exception as e:
+            print(f"Local ASR error: {e}")
+
+    # 通用语音识别
+    if not text and settings.DASHSCOPE_API_KEY:
+        try:
+            provider = get_voice_provider(voice_provider)
+            text = await provider.speech_to_text(audio_bytes)
+        except Exception as e:
+            print(f"Voice provider error: {e}")
 
     if not text:
         text = "语音识别服务暂不可用，请使用文字输入或配置语音识别服务。"
 
     if session_id:
-        storage.add_message(session_id, "user", text)
+        storage.add_message(session_id, "user", text, message_type="audio")
 
     return {"success": True, "text": text}
 
@@ -190,15 +555,23 @@ def transcribe_audio(
 @router.post("/audio/synthesize")
 def synthesize_audio(
     request: SynthesizeRequest,
-    current_user: Annotated[dict, Depends(get_current_user)],
-    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
 ):
-    provider = get_voice_provider(request.voice_provider)
-    audio_bytes = provider.text_to_speech(request.text)
+    try:
+        provider = get_voice_provider(request.voice_provider)
+        audio_bytes = provider.text_to_speech(request.text)
+    except Exception as exc:
+        logger.warning("TTS provider unavailable: %s", exc)
+        return {
+            "success": False,
+            "error": "语音合成服务暂时不可用，请检查通义 API 网络或模型配置",
+        }
 
     if not audio_bytes:
         return {"success": False, "error": "语音合成服务未配置，请在 .env 中设置 DASHSCOPE_API_KEY"}
 
+    import os
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     filename = f"tts_{uuid.uuid4()}.wav"
     filepath = os.path.join(settings.UPLOAD_DIR, filename)
@@ -207,3 +580,282 @@ def synthesize_audio(
         f.write(audio_bytes)
 
     return {"success": True, "url": f"/api/files/{filename}"}
+
+
+@router.post("/diagnosis")
+def start_diagnosis(
+    request: DiagnosisRequest,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    """开始病虫害诊断流程"""
+    storage = StorageService(db)
+
+    session = storage.get_session(request.session_id)
+    if not session or session.user_id != current_user["id"]:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # 创建诊断记录
+    diagnosis = storage.create_diagnosis(
+        session_id=request.session_id,
+        user_id=current_user["id"],
+        crop=request.crop,
+        symptoms=[request.symptoms],
+        images=request.images,
+        status="in_progress"
+    )
+
+    # 初始 RAG 检索(带重排序与引用)
+    query = f"{request.crop} {request.symptoms}"
+    rag_prompt, retrieved_docs, citations = _rag_retrieve(query, crop=request.crop)
+
+    # 获取候选病虫害
+    candidates = []
+    for d in retrieved_docs:
+        meta = d.get("metadata", {}) or {}
+        name = meta.get("pest_disease") or meta.get("title")
+        if name:
+            candidates.append({
+                "name": name,
+                "confidence": round(float(d.get("score", 0)), 4),
+                "source": d.get("source", ""),
+            })
+    # 去重
+    seen = set()
+    deduped = []
+    for c in candidates:
+        if c["name"] not in seen:
+            seen.add(c["name"])
+            deduped.append(c)
+    candidates = deduped[:5]
+
+    # 视觉分析结果文本
+    image_analysis_text = ""
+    if request.images:
+        try:
+            from app.services.ai.local_image import classify_image, confidence_level
+            cls = classify_image(request.images[0])
+            if cls.get("success"):
+                image_analysis_text = (
+                    f"本地视觉模型识别为 {cls.get('crop','')}/{cls.get('disease','')}，"
+                    f"置信度 {float(cls.get('confidence', 0)):.0%}({confidence_level(float(cls.get('confidence', 0)))})"
+                )
+        except Exception as e:
+            print(f"diagnosis local image error: {e}")
+
+    storage.update_diagnosis(
+        diagnosis.id,
+        candidate_diseases=candidates,
+        image_analysis={"summary": image_analysis_text} if image_analysis_text else {},
+    )
+
+    # AI 判断信息是否充分
+    assessment = assess_diagnosis(
+        crop=request.crop,
+        symptoms=[request.symptoms],
+        conditions=request.conditions,
+        medications=request.medications,
+        retrieved_docs=retrieved_docs,
+        image_analysis=image_analysis_text,
+    )
+
+    if not assessment.get("sufficient"):
+        questions = assessment.get("questions") or [
+            "病害主要出现在植株的哪个部位？（叶片、茎秆、果实、根系）",
+            "病斑的颜色、形状、大小是怎样的？"
+        ]
+        return {
+            "success": True,
+            "id": diagnosis.id,
+            "diagnosis_id": diagnosis.id,
+            "status": "need_more_info",
+            "candidates": candidates,
+            "questions": questions[:2],
+            "message": "需要更多信息才能准确诊断，请回答以下问题："
+        }
+
+    # 生成综合诊断
+    diagnosis_result = generate_diagnosis(
+        crop=request.crop,
+        symptoms=[request.symptoms],
+        conditions=request.conditions,
+        medications=request.medications,
+        retrieved_docs=retrieved_docs,
+        image_analysis=image_analysis_text,
+        candidate_diseases=candidates,
+    )
+
+    confidence = float(assessment.get("confidence") or (candidates[0]["confidence"] if candidates else 0.3))
+    if not diagnosis_result:
+        if candidates:
+            diagnosis_result = (
+                f"初步判断：{candidates[0]['name']}\n可信度：{confidence:.0%}\n\n"
+                "建议结合田间实际情况进一步确认。"
+            )
+        else:
+            diagnosis_result = "暂时无法确定具体病虫害，请提供更多症状描述或上传图片。"
+
+    storage.update_diagnosis(
+        diagnosis.id,
+        final_diagnosis=diagnosis_result,
+        confidence=confidence,
+        status="completed"
+    )
+
+    storage.add_message(
+        request.session_id,
+        "assistant",
+        diagnosis_result,
+        message_type="diagnosis",
+        metadata={
+            "diagnosis_id": diagnosis.id,
+            "candidates": candidates,
+            "citations": citations,
+            "retrieved_sources": [d["source"] for d in retrieved_docs],
+            "confidence": confidence,
+        }
+    )
+
+    return {
+        "success": True,
+        "id": diagnosis.id,
+        "diagnosis_id": diagnosis.id,
+        "status": "completed",
+        "diagnosis": diagnosis_result,
+        "final_diagnosis": diagnosis_result,
+        "candidates": candidates,
+        "citations": citations,
+        "confidence": confidence
+    }
+
+
+@router.post("/diagnosis/{diagnosis_id}/continue")
+def continue_diagnosis(
+    diagnosis_id: str,
+    request: MultiTurnRequest,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    """继续多轮问诊"""
+    storage = StorageService(db)
+
+    diagnosis = storage.get_diagnosis(diagnosis_id)
+    if not diagnosis or diagnosis.user_id != current_user["id"]:
+        raise HTTPException(status_code=404, detail="Diagnosis not found")
+
+    # 添加用户补充信息
+    symptoms = list(diagnosis.symptoms or [])
+    if request.user_response.strip() and not request.skip:
+        symptoms.append(request.user_response.strip())
+        storage.update_diagnosis(diagnosis_id, symptoms=symptoms)
+
+    # 重新检索
+    query = f"{diagnosis.crop} {' '.join(symptoms)}"
+    rag_prompt, retrieved_docs, citations = _rag_retrieve(query, crop=diagnosis.crop)
+
+    # 更新候选
+    candidates = list(diagnosis.candidate_diseases or [])
+    for d in retrieved_docs:
+        meta = d.get("metadata", {}) or {}
+        name = meta.get("pest_disease") or meta.get("title")
+        if name and all(c.get("name") != name for c in candidates):
+            candidates.append({
+                "name": name,
+                "confidence": round(float(d.get("score", 0)), 4),
+                "source": d.get("source", ""),
+            })
+
+    # AI 再次判断信息充分度
+    assessment = assess_diagnosis(
+        crop=diagnosis.crop,
+        symptoms=symptoms,
+        retrieved_docs=retrieved_docs,
+    )
+
+    max_rounds = settings.DIAGNOSIS_MAX_ROUNDS
+    if not request.skip and not assessment.get("sufficient") and (max_rounds == 0 or len(symptoms) < max_rounds):
+        storage.update_diagnosis(diagnosis_id, candidate_diseases=candidates)
+        return {
+            "success": True,
+            "id": diagnosis_id,
+            "diagnosis_id": diagnosis_id,
+            "status": "need_more_info",
+            "questions": (assessment.get("questions") or ["请补充更多症状细节。"])[:2],
+            "candidates": candidates,
+        }
+
+    # 生成最终诊断
+    result = generate_diagnosis(
+        crop=diagnosis.crop,
+        symptoms=symptoms,
+        retrieved_docs=retrieved_docs,
+        candidate_diseases=candidates,
+    )
+    confidence = float(assessment.get("confidence") or (candidates[0]["confidence"] if candidates else 0.3))
+    if not result:
+        if candidates:
+            result = f"综合诊断：{candidates[0]['name']}\n可信度：{confidence:.0%}\n\n建议结合田间实际进一步确认。"
+        else:
+            result = "根据您提供的信息，暂时无法确定具体病虫害。建议咨询当地农技人员。"
+
+    storage.update_diagnosis(
+        diagnosis_id,
+        final_diagnosis=result,
+        confidence=confidence,
+        candidate_diseases=candidates,
+        status="completed",
+    )
+    storage.add_message(
+        diagnosis.session_id,
+        "assistant",
+        result,
+        message_type="diagnosis",
+        metadata={
+            "diagnosis_id": diagnosis_id,
+            "candidates": candidates,
+            "citations": citations,
+            "retrieved_sources": [d["source"] for d in retrieved_docs],
+            "confidence": confidence,
+        },
+    )
+
+    return {
+        "success": True,
+        "id": diagnosis_id,
+        "diagnosis_id": diagnosis_id,
+        "status": "completed",
+        "diagnosis": result,
+        "final_diagnosis": result,
+        "candidates": candidates,
+        "citations": citations,
+        "confidence": confidence,
+    }
+
+
+@router.get("/diagnosis/{diagnosis_id}")
+def get_diagnosis(
+    diagnosis_id: str,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    diagnosis = storage.get_diagnosis(diagnosis_id)
+    if not diagnosis or diagnosis.user_id != current_user["id"]:
+        raise HTTPException(status_code=404, detail="Diagnosis not found")
+
+    return {
+        "id": diagnosis.id,
+        "session_id": diagnosis.session_id,
+        "crop": diagnosis.crop,
+        "symptoms": diagnosis.symptoms,
+        "images": diagnosis.images,
+        "image_analysis": diagnosis.image_analysis,
+        "candidate_diseases": diagnosis.candidate_diseases,
+        "final_diagnosis": diagnosis.final_diagnosis,
+        "confidence": diagnosis.confidence,
+        "treatment_advice": diagnosis.treatment_advice,
+        "prevention_advice": diagnosis.prevention_advice,
+        "status": diagnosis.status,
+        "expert_reviewed": diagnosis.expert_reviewed,
+        "created_at": to_iso(diagnosis.created_at)
+    }

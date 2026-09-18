@@ -1,65 +1,94 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
+import { authApi } from '@/api'
+import type { User, ChatSettings } from '@/types'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(localStorage.getItem('token'))
-  const username = ref<string>(localStorage.getItem('username') || '')
+  const user = ref<User | null>(null)
+  const settings = ref<ChatSettings>({
+    text_provider: 'deepseek',
+    model: 'deepseek-chat',
+    temperature: 0.7,
+    max_tokens: 2048,
+    auto_fallback: true,
+  })
 
-  const isLoggedIn = () => !!token.value
+  const isLoggedIn = computed(() => !!token.value)
+  const isAdmin = computed(() => user.value?.role === 'admin')
+  const isExpert = computed(() => user.value?.role === 'expert' || user.value?.role === 'admin')
+  const username = computed(() => user.value?.username || '')
 
-  const register = async (newUsername: string, newPassword: string): Promise<boolean> => {
-    try {
-      const response = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ username: newUsername, password: newPassword }),
-      })
-      return response.ok
-    } catch {
-      return false
-    }
+  async function login(username: string, password: string) {
+    const response = await authApi.login(username, password)
+    token.value = response.access_token
+    localStorage.setItem('token', response.access_token)
+    await fetchUser()
+    return true
   }
 
-  const login = async (_username: string, _password: string): Promise<boolean> => {
-    try {
-      const response = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          username: _username,
-          password: _password,
-        }),
-      })
-      if (!response.ok) return false
+  async function register(data: { username: string; password: string; email?: string }) {
+    await authApi.register(data)
+    return await login(data.username, data.password)
+  }
 
-      const data = await response.json()
-      token.value = data.access_token
-      username.value = _username
-      localStorage.setItem('token', data.access_token)
-      localStorage.setItem('username', _username)
+  async function fetchUser() {
+    try {
+      const response = await authApi.getMe()
+      user.value = response
+      // 加载用户设置
+      const settingsResponse = await authApi.getSettings()
+      if (settingsResponse.settings) {
+        settings.value = { ...settings.value, ...settingsResponse.settings }
+      }
       return true
     } catch {
       return false
     }
   }
 
-  const logout = () => {
+  async function updateProfile(data: { avatar?: string; region?: string; crops?: string[] }) {
+    const response = await authApi.updateProfile(data)
+    if (user.value) {
+      user.value = { ...user.value, ...response }
+    }
+  }
+
+  async function changePassword(old_password: string, new_password: string) {
+    await authApi.changePassword(old_password, new_password)
+  }
+
+  async function saveSettings(newSettings: Partial<ChatSettings>) {
+    const merged = { ...settings.value, ...newSettings }
+    await authApi.updateSettings(merged)
+    settings.value = merged
+  }
+
+  function logout() {
     token.value = null
-    username.value = ''
+    user.value = null
     localStorage.removeItem('token')
-    localStorage.removeItem('username')
+  }
+
+  // 初始化
+  if (token.value) {
+    fetchUser()
   }
 
   return {
     token,
-    username,
+    user,
+    settings,
     isLoggedIn,
-    register,
+    isAdmin,
+    isExpert,
+    username,
     login,
+    register,
+    fetchUser,
+    updateProfile,
+    changePassword,
+    saveSettings,
     logout,
   }
 })

@@ -1,35 +1,120 @@
+// ============ 农业绿·专业 设计系统 ============
+// 全局设计 token,所有页面统一使用 var(--ag-*),保证视觉一致
+:root {
+  // ---- 品牌主色:深农绿 ----
+  --ag-primary: #2e7d46;
+  --ag-primary-dark: #1f5b33;
+  --ag-primary-light: #4caf6d;
+  --ag-primary-soft: #e8f3ec;
+  --ag-primary-bg: #f0f7f2;
+
+  // ---- 点缀色:丰收金(农作物成熟色调,少量使用) ----
+  --ag-accent: #c8941d;
+  --ag-accent-dark: #a67c14;
+  --ag-accent-soft: #faf3df;
+
+  // ---- 中性色 ----
+  --ag-bg: #f4f7f2;
+  --ag-surface: #ffffff;
+  --ag-text: #1e2a24;
+  --ag-text-2: #5c6b62;
+  --ag-text-3: #9aa8a0;
+  --ag-border: #e3eae2;
+
+  // ---- 侧边栏深绿渐变 ----
+  --ag-sidebar-from: #1b3d27;
+  --ag-sidebar-to: #2e7d46;
+
+  // ---- 阴影 ----
+  --ag-shadow-sm: 0 1px 3px rgba(27, 61, 39, 0.08);
+  --ag-shadow: 0 4px 14px rgba(27, 61, 39, 0.10);
+  --ag-shadow-lg: 0 12px 32px rgba(27, 61, 39, 0.16);
+
+  // ---- 圆角 ----
+  --ag-radius: 12px;
+  --ag-radius-sm: 8px;
+
+  // ---- Element Plus 主色覆盖(整套绿色系,避免蓝色) ----
+  --el-color-primary: #2e7d46;
+  --el-color-primary-light-3: #58a06b;
+  --el-color-primary-light-5: #8cbf9b;
+  --el-color-primary-light-7: #c0dcc9;
+  --el-color-primary-light-8: #d4e8db;
+  --el-color-primary-light-9: #e7f3ec;
+  --el-color-primary-dark-2: #1f5b33;
+}
+
+// ================= 全局基础 =================
 * {
+  box-sizing: border-box;
   margin: 0;
   padding: 0;
-  box-sizing: border-box;
 }
 
 html, body, #app {
-  width: 100%;
   height: 100%;
+  width: 100%;
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'HarmonyOS SC Regular', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-  font-size: 14px;
-  color: #333;
-  background: #f5f7fa;
+  background-color: var(--ag-bg);
+  color: var(--ag-text);
 }
 
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+a {
+  color: var(--ag-primary);
+  text-decoration: none;
+  &:hover { text-decoration: underline; }
 }
 
-::-webkit-scrollbar-track {
-  background: #f1f1f1;
+// ================= 滚动条 =================
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #cbd5cd; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #a3b3a7; }
+
+// ================= Element Plus 细节覆盖 =================
+.el-input__inner:focus,
+.el-textarea__inner:focus {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px var(--el-color-primary-light-9);
 }
 
-::-webkit-scrollbar-thumb {
-  background: #c1c1c1;
-  border-radius: 3px;
+.el-button--primary {
+  background-color: var(--ag-primary);
+  border-color: var(--ag-primary);
+  &:hover, &:focus {
+    background-color: var(--ag-primary-dark);
+    border-color: var(--ag-primary-dark);
+  }
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: #a8a8a8;
+.el-link.is-primary { color: var(--ag-primary); }
+.el-tag { border-radius: var(--ag-radius-sm); }
+
+// ================= 工具类 =================
+.text-center { text-align: center; }
+.text-left { text-align: left; }
+.text-right { text-align: right; }
+.mt-1 { margin-top: 4px; }
+.mt-2 { margin-top: 8px; }
+.mt-3 { margin-top: 16px; }
+.mb-1 { margin-bottom: 4px; }
+.mb-2 { margin-bottom: 8px; }
+.mb-3 { margin-bottom: 16px; }
+.flex { display: flex; }
+.flex-1 { flex: 1; }
+.items-center { align-items: center; }
+.justify-center { justify-content: center; }
+.gap-1 { gap: 4px; }
+.gap-2 { gap: 8px; }
+.gap-3 { gap: 16px; }
+
+// ================= 响应式 =================
+@media (max-width: 768px) {
+  .mobile-hidden { display: none !important; }
+  .mobile-full { width: 100% !important; }
 }

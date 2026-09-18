@@ -1,158 +1,115 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { Message, Session } from '@/types'
-import { useAuthStore } from './auth'
-import { sendMessageStream } from '@/api/chat'
+import { sessionApi, chatApi } from '@/api'
+import type { Session, Message } from '@/types'
 
 export const useChatStore = defineStore('chat', () => {
   const sessions = ref<Session[]>([])
   const currentSessionId = ref<string | null>(null)
   const messages = ref<Record<string, Message[]>>({})
   const isTyping = ref(false)
+  const currentDiagnosis = ref<any>(null)
 
   const currentSession = computed(() => {
-    return sessions.value.find((s) => s.id === currentSessionId.value)
+    return sessions.value.find((s) => s.id === currentSessionId.value) || null
   })
 
   const currentMessages = computed(() => {
     return currentSessionId.value ? messages.value[currentSessionId.value] || [] : []
   })
 
-  const getHeaders = () => {
-    const authStore = useAuthStore()
-    return {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${authStore.token}`,
-    }
-  }
-
-  const loadSessions = async () => {
+  async function loadSessions(session_type?: string) {
     try {
-      const response = await fetch('/api/sessions', {
-        headers: getHeaders(),
-      })
-      if (response.ok) {
-        const data = await response.json()
-        sessions.value = data.map((s: any) => ({
-          id: s.id,
-          title: s.title,
-          createdAt: new Date(s.created_at),
-          updatedAt: new Date(s.updated_at),
-        }))
-        if (sessions.value.length > 0 && !currentSessionId.value) {
-          currentSessionId.value = sessions.value[0].id
-          await loadMessages(sessions.value[0].id)
-        }
+      const data = await sessionApi.list({ session_type })
+      sessions.value = data
+      if (sessions.value.length > 0 && !currentSessionId.value) {
+        currentSessionId.value = sessions.value[0].id
+        await loadMessages(sessions.value[0].id)
       }
-    } catch {
+    } catch (error) {
+      console.error('Failed to load sessions:', error)
       sessions.value = []
     }
   }
 
-  const loadMessages = async (sessionId: string) => {
+  async function loadMessages(sessionId: string) {
     try {
-      const response = await fetch(`/api/sessions/${sessionId}/messages`, {
-        headers: getHeaders(),
-      })
-      if (response.ok) {
-        const data = await response.json()
-        messages.value[sessionId] = data.map((m: any) => ({
-          id: m.id,
-          role: m.role as 'user' | 'assistant',
-          content: m.content,
-          createdAt: new Date(m.created_at),
-        }))
-      }
-    } catch {
+      const data = await sessionApi.getMessages(sessionId)
+      messages.value[sessionId] = data
+    } catch (error) {
+      console.error('Failed to load messages:', error)
       messages.value[sessionId] = []
     }
   }
 
-  const createSession = async () => {
+  async function createSession(title = '新会话', session_type = 'chat') {
     try {
-      const response = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ title: '新会话' }),
-      })
-      if (response.ok) {
-        const data = await response.json()
-        const newSession: Session = {
-          id: data.id,
-          title: data.title,
-          createdAt: new Date(data.created_at),
-          updatedAt: new Date(data.updated_at),
-        }
-        sessions.value.unshift(newSession)
-        currentSessionId.value = newSession.id
-        messages.value[newSession.id] = []
-        return newSession
-      }
-    } catch {}
-    return null
+      const newSession = await sessionApi.create({ title, session_type })
+      sessions.value.unshift(newSession)
+      currentSessionId.value = newSession.id
+      messages.value[newSession.id] = []
+      return newSession
+    } catch (error) {
+      console.error('Failed to create session:', error)
+      return null
+    }
   }
 
-  const selectSession = async (sessionId: string) => {
+  async function selectSession(sessionId: string) {
     currentSessionId.value = sessionId
     if (!messages.value[sessionId]) {
       await loadMessages(sessionId)
     }
   }
 
-  const deleteSession = async (sessionId: string) => {
+  async function deleteSession(sessionId: string) {
     try {
-      const response = await fetch(`/api/sessions/${sessionId}`, {
-        method: 'DELETE',
-        headers: getHeaders(),
-      })
-      if (response.ok) {
-        const index = sessions.value.findIndex((s) => s.id === sessionId)
-        if (index !== -1) {
-          sessions.value.splice(index, 1)
-          delete messages.value[sessionId]
-          if (currentSessionId.value === sessionId) {
-            currentSessionId.value = sessions.value[0]?.id || null
-            if (currentSessionId.value) {
-              await loadMessages(currentSessionId.value)
-            }
+      await sessionApi.delete(sessionId)
+      const index = sessions.value.findIndex((s) => s.id === sessionId)
+      if (index !== -1) {
+        sessions.value.splice(index, 1)
+        delete messages.value[sessionId]
+        if (currentSessionId.value === sessionId) {
+          currentSessionId.value = sessions.value[0]?.id || null
+          if (currentSessionId.value) {
+            await loadMessages(currentSessionId.value)
           }
         }
       }
-    } catch {}
+    } catch (error) {
+      console.error('Failed to delete session:', error)
+    }
   }
 
-  const updateSessionTitle = async (sessionId: string, title: string) => {
+  async function updateSessionTitle(sessionId: string, title: string) {
     try {
-      const response = await fetch(`/api/sessions/${sessionId}/title`, {
-        method: 'PATCH',
-        headers: getHeaders(),
-        body: JSON.stringify({ title }),
-      })
-      if (response.ok) {
-        const session = sessions.value.find((s) => s.id === sessionId)
-        if (session) {
-          session.title = title
-        }
+      const updated = await sessionApi.update(sessionId, { title })
+      const session = sessions.value.find((s) => s.id === sessionId)
+      if (session) {
+        session.title = updated.title
       }
-    } catch {}
+    } catch (error) {
+      console.error('Failed to update session title:', error)
+    }
   }
 
-  const addMessage = (sessionId: string, message: Message) => {
+  function addMessage(sessionId: string, message: Message) {
     if (!messages.value[sessionId]) {
       messages.value[sessionId] = []
     }
     messages.value[sessionId].push(message)
 
+    // 更新会话标题
     const session = sessions.value.find((s) => s.id === sessionId)
     if (session) {
-      session.updatedAt = new Date()
-      if (messages.value[sessionId].length === 1) {
-        session.title = message.content.substring(0, 20) + (message.content.length > 20 ? '...' : '')
+      if (messages.value[sessionId].length === 1 && message.role === 'user') {
+        session.title = message.content.substring(0, 30) + (message.content.length > 30 ? '...' : '')
       }
+      session.updated_at = new Date().toISOString()
     }
   }
 
-  const updateMessageContent = (sessionId: string, messageId: string, content: string) => {
+  function updateMessageContent(sessionId: string, messageId: string, content: string) {
     const sessionMessages = messages.value[sessionId]
     if (sessionMessages) {
       const message = sessionMessages.find((m) => m.id === messageId)
@@ -162,40 +119,184 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  const sendMessageStreamFn = async (sessionId: string, content: string) => {
+  function appendMessageContent(sessionId: string, messageId: string, content: string) {
+    const sessionMessages = messages.value[sessionId]
+    if (sessionMessages) {
+      const message = sessionMessages.find((m) => m.id === messageId)
+      if (message) {
+        message.content += content
+      }
+    }
+  }
+
+  function appendReasoningContent(sessionId: string, messageId: string, content: string) {
+    const sessionMessages = messages.value[sessionId]
+    if (sessionMessages) {
+      const message = sessionMessages.find((m) => m.id === messageId)
+      if (message) {
+        message.reasoning_content = (message.reasoning_content || '') + content
+      }
+    }
+  }
+
+  async function sendMessageStream(
+    sessionId: string,
+    content: string,
+    options?: {
+      text_provider?: string
+      model?: string
+      temperature?: number
+      max_tokens?: number
+      use_rag?: boolean
+    }
+  ) {
     const userMessage: Message = {
       id: `msg-${Date.now()}`,
+      session_id: sessionId,
       role: 'user',
       content,
-      createdAt: new Date(),
+      reasoning_content: '',
+      message_type: 'text',
+      images: [],
+      metadata: {},
+      created_at: new Date().toISOString(),
     }
     addMessage(sessionId, userMessage)
 
     const assistantMessage: Message = {
       id: `msg-${Date.now()}-assistant`,
+      session_id: sessionId,
       role: 'assistant',
       content: '',
-      reasoningContent: '',
-      createdAt: new Date(),
+      reasoning_content: '',
+      message_type: 'text',
+      images: [],
+      metadata: {},
+      created_at: new Date().toISOString(),
     }
     addMessage(sessionId, assistantMessage)
     isTyping.value = true
 
     try {
-      for await (const chunk of sendMessageStream(sessionId, content)) {
-        if (chunk.content) {
-          assistantMessage.content += chunk.content
-        }
-        if (chunk.reasoning) {
-          assistantMessage.reasoningContent += chunk.reasoning
-        }
-        if (chunk.done) {
-          break
+      for await (const data of chatApi.streamChat({
+        session_id: sessionId,
+        content,
+        ...options,
+      })) {
+        if (data.type === 'done') {
+          isTyping.value = false
+          return
+        } else if (data.type === 'sources') {
+          assistantMessage.metadata = {
+            ...assistantMessage.metadata,
+            retrieved_sources: data.sources,
+            citations: data.citations || [],
+          }
+        } else {
+          if (data.content) {
+            appendMessageContent(sessionId, assistantMessage.id, data.content)
+          }
+          if (data.reasoning_content) {
+            appendReasoningContent(sessionId, assistantMessage.id, data.reasoning_content)
+          }
         }
       }
+    } catch (error) {
+      console.error('Stream error:', error)
+      const errorMsg = '对话出错，请重试'
+      updateMessageContent(sessionId, assistantMessage.id, errorMsg)
     } finally {
       isTyping.value = false
     }
+  }
+
+  async function sendVisionMessage(
+    sessionId: string,
+    file: File,
+    prompt = '请识别图片中的农作物病虫害，并给出防治建议',
+    vision_provider = 'tongyi'
+  ) {
+    const userMessage: Message = {
+      id: `msg-${Date.now()}`,
+      session_id: sessionId,
+      role: 'user',
+      content: `[图片] ${prompt}`,
+      reasoning_content: '',
+      message_type: 'image',
+      images: [URL.createObjectURL(file)],
+      metadata: {},
+      created_at: new Date().toISOString(),
+    }
+    addMessage(sessionId, userMessage)
+
+    const assistantMessage: Message = {
+      id: `msg-${Date.now()}-assistant`,
+      session_id: sessionId,
+      role: 'assistant',
+      content: '',
+      reasoning_content: '',
+      message_type: 'text',
+      images: [],
+      metadata: {},
+      created_at: new Date().toISOString(),
+    }
+    addMessage(sessionId, assistantMessage)
+    isTyping.value = true
+
+    try {
+      const response = await chatApi.visionUpload(sessionId, file, prompt, vision_provider)
+      updateMessageContent(sessionId, assistantMessage.id, response.content)
+      assistantMessage.metadata = {
+        image_analysis: response.image_analysis,
+        quality: (response as any).quality,
+        citations: (response as any).citations || [],
+        confidence: (response as any).confidence,
+        confidence_level: (response as any).confidence_level,
+      }
+    } catch (error) {
+      console.error('Vision error:', error)
+      updateMessageContent(sessionId, assistantMessage.id, '图片分析失败，请重试')
+    } finally {
+      isTyping.value = false
+    }
+  }
+
+  async function startDiagnosis(data: {
+    session_id: string
+    crop: string
+    symptoms: string
+    conditions?: string
+    medications?: string
+    images?: string[]
+  }) {
+    currentDiagnosis.value = null
+    try {
+      const response = await chatApi.startDiagnosis(data)
+      currentDiagnosis.value = response
+      return response
+    } catch (error) {
+      console.error('Diagnosis error:', error)
+      throw error
+    }
+  }
+
+  async function continueDiagnosis(diagnosis_id: string, user_response: string, skip = false) {
+    try {
+      const response = await chatApi.continueDiagnosis(diagnosis_id, user_response, skip)
+      currentDiagnosis.value = response
+      return response
+    } catch (error) {
+      console.error('Continue diagnosis error:', error)
+      throw error
+    }
+  }
+
+  async function exportSession(sessionId: string, format: 'markdown' | 'json' | 'txt' = 'markdown') {
+    return await sessionApi.export(sessionId, format)
+  }
+
+  function clearCurrentDiagnosis() {
+    currentDiagnosis.value = null
   }
 
   return {
@@ -203,6 +304,7 @@ export const useChatStore = defineStore('chat', () => {
     currentSessionId,
     messages,
     isTyping,
+    currentDiagnosis,
     currentSession,
     currentMessages,
     loadSessions,
@@ -213,6 +315,13 @@ export const useChatStore = defineStore('chat', () => {
     updateSessionTitle,
     addMessage,
     updateMessageContent,
-    sendMessageStreamFn,
+    appendMessageContent,
+    appendReasoningContent,
+    sendMessageStream,
+    sendVisionMessage,
+    startDiagnosis,
+    continueDiagnosis,
+    exportSession,
+    clearCurrentDiagnosis,
   }
 })

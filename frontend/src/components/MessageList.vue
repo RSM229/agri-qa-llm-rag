@@ -10,9 +10,19 @@
         </div>
         <div class="content">
           <div class="role-label">{{ message.role === 'user' ? '用户' : 'AI助手' }}</div>
+          <div v-if="message.images?.length" class="message-images">
+            <img
+              v-for="(image, index) in message.images"
+              :key="`${message.id}-image-${index}`"
+              :src="imageSrc(image)"
+              alt="用户上传的作物图片"
+              class="message-image"
+            />
+          </div>
           <div class="text" v-html="formatContent(message.content)"></div>
 
-          <div v-if="message.reasoningContent" class="reasoning-section">
+          <!-- 推理过程 -->
+          <div v-if="message.reasoning_content" class="reasoning-section">
             <el-button
               type="text"
               size="small"
@@ -23,12 +33,78 @@
               {{ expandedReasoning.includes(message.id) ? '收起思考过程' : '查看思考过程' }}
             </el-button>
             <div v-show="expandedReasoning.includes(message.id)" class="reasoning-content">
-              <div v-html="formatContent(message.reasoningContent)"></div>
+              <div v-html="formatContent(message.reasoning_content)"></div>
             </div>
           </div>
 
+          <!-- 知识来源 / 可追溯引用 -->
+          <div v-if="hasSources(message)" class="sources-section">
+            <el-button
+              type="text"
+              size="small"
+              class="sources-toggle"
+              @click="toggleSources(message.id)"
+            >
+              <el-icon><component :is="expandedSources.includes(message.id) ? ArrowDown : ArrowRight" /></el-icon>
+              {{ expandedSources.includes(message.id) ? '收起参考来源' : '查看知识依据' }}
+            </el-button>
+            <div v-show="expandedSources.includes(message.id)" class="sources-content">
+              <template v-if="message.metadata?.citations?.length">
+                <el-tag
+                  v-for="cite in message.metadata.citations"
+                  :key="cite.index"
+                  size="small"
+                  effect="light"
+                  class="source-tag clickable"
+                  @click="openCitation(cite)"
+                >
+                  [{{ cite.index }}] {{ cite.title || cite.source }}
+                </el-tag>
+              </template>
+              <template v-else>
+                <el-tag
+                  v-for="src in message.metadata?.retrieved_sources || []"
+                  :key="src"
+                  size="small"
+                  effect="light"
+                  class="source-tag"
+                >{{ src }}</el-tag>
+              </template>
+            </div>
+          </div>
+
+          <!-- 图片质量提示 -->
+          <div v-if="message.metadata?.quality && !message.metadata.quality.passed" class="quality-warning">
+            <el-alert
+              :title="'图片质量：' + message.metadata.quality.message"
+              type="warning"
+              show-icon
+              :closable="false"
+            />
+          </div>
+
+          <!-- 图片分析结果 -->
+          <div v-if="message.metadata?.image_analysis" class="image-analysis">
+            <el-alert
+              title="图片分析结果"
+              :description="formatImageAnalysis(message.metadata.image_analysis)"
+              type="info"
+              show-icon
+              class="analysis-alert"
+            />
+          </div>
+
           <div class="message-footer">
-            <span class="time">{{ formatTime(message.createdAt) }}</span>
+            <span class="time">{{ formatTime(message.created_at) }}</span>
+            <el-button
+              type="text"
+              size="small"
+              class="copy-btn"
+              @click="copyMessage(message.content)"
+            >
+              <el-icon><CopyDocument /></el-icon>
+              复制
+            </el-button>
             <el-button
               v-if="message.role === 'assistant'"
               type="text"
@@ -40,11 +116,32 @@
               <el-icon><VideoPlay /></el-icon>
               {{ speakingId === message.id ? '停止' : '朗读' }}
             </el-button>
+            <el-button
+              v-if="message.role === 'assistant'"
+              type="text"
+              size="small"
+              class="favorite-btn"
+              @click="favoriteMessage(message)"
+            >
+              <el-icon><CollectionTag /></el-icon>
+              收藏
+            </el-button>
+            <el-button
+              v-if="message.role === 'assistant'"
+              type="text"
+              size="small"
+              class="feedback-btn"
+              @click="showFeedback(message.id)"
+            >
+              <el-icon><Star /></el-icon>
+              评价
+            </el-button>
           </div>
         </div>
       </div>
     </div>
 
+    <!-- 正在输入指示器 -->
     <div v-if="isTyping" class="message-item">
       <div class="message-bubble assistant">
         <div class="avatar">
@@ -63,27 +160,72 @@
       </div>
     </div>
 
-    <div v-if="messages.length === 0 && !isTyping" class="empty-chat">
-      <el-icon class="empty-icon"><MessageIcon /></el-icon>
-      <h3>开始对话</h3>
-      <p>发送消息开始与AI赋农助手交流</p>
-    </div>
+    <!-- 知识依据详情 -->
+    <el-dialog v-model="citationVisible" title="知识依据" width="620px" append-to-body>
+      <div v-if="activeCitation" class="citation-detail">
+        <h4>[{{ activeCitation.index }}] {{ activeCitation.title || activeCitation.source }}</h4>
+        <div class="citation-meta">
+          <el-tag v-if="activeCitation.crop" size="small" type="success">{{ activeCitation.crop }}</el-tag>
+          <el-tag v-if="activeCitation.pest_disease" size="small">{{ activeCitation.pest_disease }}</el-tag>
+          <span class="citation-source">来源：{{ activeCitation.source || '未知' }}</span>
+          <span class="citation-score">相关度：{{ (activeCitation.score * 100).toFixed(1) }}%</span>
+        </div>
+        <p class="citation-text">{{ activeCitation.text }}</p>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, watch, nextTick } from 'vue'
-import type { Message } from '@/types'
-import { Message as MessageIcon, User, ChatDotRound, ArrowRight, ArrowDown, VideoPlay } from '@element-plus/icons-vue'
-import { synthesizeAudio } from '@/api/chat'
+import type { Message, Citation } from '@/types'
+import { ElMessage } from 'element-plus'
+import { User, ChatDotRound, ArrowRight, ArrowDown, VideoPlay, CopyDocument, Star, CollectionTag } from '@element-plus/icons-vue'
+import { chatApi, favoriteApi } from '@/api'
+import DOMPurify from 'dompurify'
 
 const props = defineProps<{
   messages: Message[]
   isTyping: boolean
 }>()
 
+const emit = defineEmits<{
+  (e: 'feedback', messageId: string): void
+}>()
+
+const citationVisible = ref(false)
+const activeCitation = ref<Citation | null>(null)
+
+const hasSources = (message: Message) => {
+  return Boolean(
+    message.metadata?.citations?.length ||
+    message.metadata?.retrieved_sources?.length
+  )
+}
+
+const openCitation = (cite: Citation) => {
+  activeCitation.value = cite
+  citationVisible.value = true
+}
+
+const favoriteMessage = async (message: Message) => {
+  try {
+    await favoriteApi.create({
+      item_type: 'message',
+      item_id: message.id,
+      title: message.content.slice(0, 50),
+      content: message.content,
+      metadata: message.metadata || {},
+    })
+    ElMessage.success('已加入收藏')
+  } catch {
+    ElMessage.error('收藏失败')
+  }
+}
+
 const listRef = ref<HTMLElement | null>(null)
 const expandedReasoning = ref<string[]>([])
+const expandedSources = ref<string[]>([])
 const speakingId = ref<string | null>(null)
 const audioElement = ref<HTMLAudioElement | null>(null)
 const isBrowserTTS = ref(false)
@@ -98,21 +240,66 @@ watch(
   }
 )
 
-const formatTime = (date: Date) => {
-  return new Date(date).toLocaleTimeString('zh-CN', {
+const formatTime = (dateStr: string) => {
+  return new Date(dateStr).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
     minute: '2-digit',
   })
 }
 
+const imageSrc = (image: string) => {
+  if (image.startsWith('data:') || image.startsWith('blob:') || image.startsWith('/')) return image
+  return `data:image/jpeg;base64,${image}`
+}
+
 const formatContent = (content: string) => {
-  return content
+  return DOMPurify.sanitize(content.replace(/#/g, '')
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
     .replace(/\n\n/g, '</p><p>')
     .replace(/\n/g, '<br>')
     .replace(/^(.*)$/, '<p>$1</p>')
-    .replace(/^<p><\/p>$/, '')
+    .replace(/^<p><\/p>$/, ''))
+}
+
+const formatImageAnalysis = (analysis: any) => {
+  if (!analysis) return ''
+  if (typeof analysis === 'string') return analysis
+  if (analysis.result) return analysis.result
+
+  if (analysis.provider === 'local_yolo_mobilenetv3') {
+    const lines: string[] = []
+    const type = analysis.diagnosis_type === 'local_region' ? '局部(定位区域)' : '全局'
+    lines.push(`识别方式：${type}（${analysis.region_source === 'attention' ? '注意力定位' : analysis.region_source === 'yolo' ? 'YOLO检测' : '全图'}）`)
+    if (analysis.crop || analysis.disease) {
+      lines.push(`作物：${analysis.crop || '未知'}，病虫害：${analysis.disease || '未知'}`)
+    }
+    if (analysis.confidence != null) {
+      lines.push(`置信度：${(Number(analysis.confidence) * 100).toFixed(1)}% (${analysis.confidence_level || ''})`)
+    }
+    const yolo = analysis.yolo || {}
+    if (yolo.available) {
+      lines.push(`YOLO 检测：${(yolo.count || 0) > 0 ? `检测到 ${yolo.count} 个疑似病害区域` : '未检测到明显病害区域'}`)
+      if (yolo.count > 0 && Array.isArray(yolo.boxes)) {
+        yolo.boxes.forEach((b: any, i: number) => {
+          lines.push(`  区域${i + 1}: (${Math.round(b.x1)},${Math.round(b.y1)})-(${Math.round(b.x2)},${Math.round(b.y2)}) 置信度${b.confidence.toFixed(2)}`)
+        })
+      }
+    }
+    const attention = analysis.attention || {}
+    if (attention.count > 0 && Array.isArray(attention.boxes)) {
+      lines.push(`注意力定位：检出 ${attention.count} 个疑似病害区域`)
+      attention.boxes.forEach((b: any, i: number) => {
+        lines.push(`  区域${i + 1}: (${Math.round(b.x1)},${Math.round(b.y1)})-(${Math.round(b.x2)},${Math.round(b.y2)}) 置信度${b.confidence.toFixed(2)}`)
+      })
+    }
+    if (Array.isArray(analysis.top_k) && analysis.top_k.length > 0) {
+      lines.push('Top结果: ' + analysis.top_k.map((t: any) => `${t.disease}(${(t.confidence * 100).toFixed(1)}%)`).join(', '))
+    }
+    return lines.join('\n')
+  }
+
+  return JSON.stringify(analysis, null, 2)
 }
 
 const toggleReasoning = (messageId: string) => {
@@ -121,6 +308,30 @@ const toggleReasoning = (messageId: string) => {
     expandedReasoning.value.push(messageId)
   } else {
     expandedReasoning.value.splice(index, 1)
+  }
+}
+
+const toggleSources = (messageId: string) => {
+  const index = expandedSources.value.indexOf(messageId)
+  if (index === -1) {
+    expandedSources.value.push(messageId)
+  } else {
+    expandedSources.value.splice(index, 1)
+  }
+}
+
+const copyMessage = async (content: string) => {
+  try {
+    await navigator.clipboard.writeText(content)
+    ElMessage.success('已复制到剪贴板')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = content
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+    ElMessage.success('已复制到剪贴板')
   }
 }
 
@@ -142,7 +353,7 @@ const speakMessage = async (message: Message) => {
   isBrowserTTS.value = false
 
   try {
-    const result = await synthesizeAudio(message.content)
+    const result = await chatApi.synthesizeAudio(message.content)
     if (result.success && result.url) {
       audioElement.value = new Audio(result.url)
       audioElement.value.onended = () => {
@@ -175,6 +386,10 @@ const speakMessage = async (message: Message) => {
     isBrowserTTS.value = false
   }
 }
+
+const showFeedback = (messageId: string) => {
+  emit('feedback', messageId)
+}
 </script>
 
 <style scoped>
@@ -183,6 +398,7 @@ const speakMessage = async (message: Message) => {
   overflow-y: auto;
   padding: 20px;
 }
+.message-list:empty { display: none; }
 
 .message-item {
   margin-bottom: 20px;
@@ -206,7 +422,7 @@ const speakMessage = async (message: Message) => {
 }
 
 .content {
-  max-width: 70%;
+  max-width: 75%;
 }
 
 .role-label {
@@ -227,36 +443,18 @@ const speakMessage = async (message: Message) => {
   word-break: break-word;
 }
 
-.text p {
-  margin: 0 0 8px;
-}
+.text p { margin: 0 0 8px; }
+.text p:last-child { margin-bottom: 0; }
+.text strong { color: var(--ag-primary); font-weight: 600; }
+.text em { font-style: italic; }
+.text ul, .text ol { padding-left: 20px; margin: 6px 0; }
+.text li { margin-bottom: 4px; }
+.text code { background: #f0f0f0; padding: 2px 6px; border-radius: 4px; font-size: 13px; }
+.text blockquote { border-left: 3px solid var(--ag-primary); padding-left: 12px; margin: 8px 0; color: #666; font-style: italic; }
 
-.text p:last-child {
-  margin-bottom: 0;
-}
-
-.text strong {
-  color: #10b981;
-  font-weight: 600;
-}
-
-.text em {
-  font-style: italic;
-}
-
-.message-bubble.assistant .text {
-  background: #e8f5e9;
-  border-radius: 8px;
-}
-
-.message-bubble.user .text {
-  background: #10b981;
-  color: #fff;
-}
-
-.message-bubble.user .text strong {
-  color: #fff;
-}
+.message-bubble.assistant .text { background: var(--ag-primary-soft); border-radius: 8px; }
+.message-bubble.user .text { background: var(--ag-primary); color: #fff; }
+.message-bubble.user .text strong { color: #fff; }
 
 .message-footer {
   display: flex;
@@ -265,35 +463,22 @@ const speakMessage = async (message: Message) => {
   margin-top: 8px;
 }
 
-.time {
-  font-size: 12px;
-  color: #999;
-}
+.time { font-size: 12px; color: #999; }
+.message-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.message-image { display: block; max-width: min(320px, 100%); max-height: 260px; border-radius: 10px; object-fit: contain; background: #f5f7fa; }
+.speak-btn, .copy-btn, .feedback-btn { font-size: 12px; padding: 0; }
+.speak-btn { color: var(--ag-primary); }
+.speak-btn:hover, .speak-btn.playing { color: var(--ag-primary-dark); }
+.copy-btn { color: var(--ag-text-3); }
+.copy-btn:hover { color: var(--ag-primary); }
+.feedback-btn { color: var(--ag-accent); }
+.feedback-btn:hover { color: var(--ag-accent-dark); }
+.favorite-btn { color: var(--ag-primary); }
+.favorite-btn:hover { color: var(--ag-primary-dark); }
 
-.speak-btn {
-  font-size: 12px;
-  color: #10b981;
-  padding: 0;
-}
-
-.speak-btn:hover,
-.speak-btn.playing {
-  color: #059669;
-}
-
-.reasoning-section {
-  margin-top: 8px;
-}
-
-.reasoning-toggle {
-  font-size: 12px;
-  color: #10b981;
-  padding: 0;
-}
-
-.reasoning-toggle:hover {
-  color: #059669;
-}
+.reasoning-section, .sources-section { margin-top: 8px; }
+.reasoning-toggle, .sources-toggle { font-size: 12px; color: var(--ag-primary); padding: 0; }
+.reasoning-toggle:hover, .sources-toggle:hover { color: var(--ag-primary-dark); }
 
 .reasoning-content {
   background: #f5f5f5;
@@ -303,33 +488,47 @@ const speakMessage = async (message: Message) => {
   line-height: 1.6;
   color: #666;
   margin-top: 8px;
-  border-left: 3px solid #10b981;
+  border-left: 3px solid var(--ag-primary);
 }
 
-.reasoning-content p {
-  margin: 0 0 6px;
+.sources-content {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px;
+  background: #f5f7fa;
+  border-radius: 6px;
 }
 
-.reasoning-content p:last-child {
-  margin-bottom: 0;
-}
+.source-tag { cursor: default; }
+.source-tag.clickable { cursor: pointer; }
+.source-tag.clickable:hover { background: var(--ag-primary); color: #fff; border-color: var(--ag-primary); }
+
+.quality-warning { margin-top: 8px; }
+.image-analysis { margin-top: 8px; }
+.analysis-alert { margin: 0; }
+
+.citation-detail h4 { margin: 0 0 10px; color: #1a1a1a; }
+.citation-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.citation-source, .citation-score { font-size: 12px; color: #999; }
+.citation-text { white-space: pre-wrap; line-height: 1.7; color: #333; background: #f7faf8; padding: 12px; border-radius: 8px; }
 
 .typing-indicator {
   display: flex;
   gap: 4px;
   padding: 12px 16px;
-  background: #e8f5e9;
+  background: var(--ag-primary-soft);
   border-radius: 8px;
 }
 
 .dot {
   width: 6px;
   height: 6px;
-  background: #10b981;
+  background: var(--ag-primary);
   border-radius: 50%;
   animation: bounce 1.4s infinite ease-in-out;
 }
-
 .dot:nth-child(1) { animation-delay: -0.32s; }
 .dot:nth-child(2) { animation-delay: -0.16s; }
 
@@ -346,20 +545,16 @@ const speakMessage = async (message: Message) => {
   height: 100%;
   color: #999;
 }
+.empty-icon { font-size: 64px; margin-bottom: 16px; color: #d9d9d9; }
+.empty-chat h3 { font-size: 18px; margin: 0 0 8px; color: #666; }
+.empty-chat p { margin: 0; }
 
-.empty-icon {
-  font-size: 64px;
-  margin-bottom: 16px;
-  color: #d9d9d9;
-}
-
-.empty-chat h3 {
-  font-size: 18px;
-  margin: 0 0 8px;
-  color: #666;
-}
-
-.empty-chat p {
-  margin: 0;
+@media (max-width: 600px) {
+  .message-list { padding: 12px; }
+  .message-bubble { gap: 8px; }
+  .content { max-width: 85%; }
+  .text { padding: 10px 14px; font-size: 13px; }
+  .avatar :deep(.el-avatar) { width: 30px; height: 30px; }
+  .empty-icon { font-size: 48px; }
 }
 </style>
