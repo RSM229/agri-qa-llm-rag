@@ -35,9 +35,16 @@ services:
       - RAG_ENABLED=true
       - RAG_PERSIST_DIR=/app/data/vector_store
       - UPLOAD_DIR=/app/uploads
+      # 容器内不能用 127.0.0.1 访问宿主机 Ollama；固定走 host.docker.internal，
+      # 需要换地址时用 shell 变量覆盖：OLLAMA_BASE_URL=... docker compose up -d
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./backend:/app
-      - ./data:/app/data
+      # 不要挂载 ./data:/app/data：顶层 data/ 为空目录，会覆盖镜像内 /app/data，
+      # 使 vector_store 找不到索引而静默退化为纯大模型作答（health 仍报 rag_enabled）。
+      # 当前索引由上面的 ./backend:/app 提供，即 backend/data/vector_store。
     ports:
       - "8000:8000"
     depends_on:
