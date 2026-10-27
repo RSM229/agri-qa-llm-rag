@@ -394,7 +394,7 @@ def vision_analysis(
             result = provider.vision(request.image_base64, request.prompt)
             image_analysis = {"provider": request.vision_provider, "result": result}
         except Exception as e:
-            print(f"Vision error: {e}")
+            logger.warning("云端视觉模型调用失败，回退本地模型: %s", e)
 
     # 3) 回退到本地深度集成模型 (YOLO 检测 + MobileNetV3 分类)
     if not result:
@@ -436,10 +436,11 @@ def vision_analysis(
                 # 说明文本同样由本地模型生成（此前硬编码走 DeepSeek，本地模式下必须换掉）
                 try:
                     result = get_provider().chat([{"role": "user", "content": prompt_text}])
-                except Exception:
+                except Exception as e:
+                    logger.warning("本地视觉说明文本生成失败，回退通用话术: %s", e)
                     result = ""
         except Exception as e:
-            print(f"Local image classification error: {e}")
+            logger.warning("本地图像分类（YOLO+MobileNetV3）失败，回退通用话术: %s", e)
 
     # 4) 图像 + RAG 知识库融合
     citations = []
@@ -459,7 +460,8 @@ def vision_analysis(
                 {"role": "user", "content": f"用户上传了一张图片并询问：{request.prompt}。请作为 AI赋农（农业病虫害问答与辅助诊断助手），给出专业的回复，告诉用户你目前无法直接查看图片，请详细描述图片中的作物、叶片、果实等情况，以便给出更准确的辅助判断和建议。{context_hint}"}
             ]
             result = ds.chat(fallback_messages)
-        except Exception:
+        except Exception as e:
+            logger.warning("图像问答兜底回复生成失败: %s", e)
             if image_analysis.get("disease"):
                 result = (
                     f"初步判断：{image_analysis.get('crop','')}{image_analysis.get('disease','')}\n"

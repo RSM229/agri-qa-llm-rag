@@ -5,6 +5,7 @@
 「香蕉枯萎病」；补一路字符二元组 BM25（中文无需分词）后明显改善。
 两路结果用 RRF（倒数排名融合）合并，避免两套分数量纲不一致。
 """
+import logging
 import math
 import os
 import re
@@ -31,9 +32,14 @@ from .vector_store import LocalVectorStore, active_directory
 from .text_cleaning import clean_retrieval_text
 from .evidence import source_years
 
+# ---- 检索行为开关 ----
+# import 期从环境变量读取默认值；运行期解析允许同名环境变量覆盖（无需重启即可切换，
+# 修复 import 期常量导致 `docker compose run -e` 不生效的问题），但模块全局一旦被显式
+# 修改（测试 patch / 代码内覆盖）则以全局为准，保证 A/B 对照与单元测试意图不被环境干扰。
 _RERANK_MODEL = os.environ.get("RAG_RERANK_MODEL", "BAAI/bge-reranker-base")
 # 混合召回开关：0 则退回纯向量检索（对照实验用）
-_HYBRID_ENABLED = os.environ.get("RAG_HYBRID", "1").lower() not in ("0", "false", "no")
+_HYBRID_RAW = os.environ.get("RAG_HYBRID", "1")
+_HYBRID_ENABLED = _HYBRID_RAW.lower() not in ("0", "false", "no")
 # 「命名主体」候选的处理方式：
 #   soft（默认）= 命名主体排前，其余候选按原融合序补后（raw 情报仍可进 top-k）
 #   hard         = 旧行为，直接用命名主体替换整个候选池（会剔除全部 raw 情报）
@@ -42,6 +48,34 @@ _HYBRID_ENABLED = os.environ.get("RAG_HYBRID", "1").lower() not in ("0", "false"
 _NAMED_SUBJECT_MODE = os.environ.get("RAG_NAMED_SUBJECT_MODE", "soft").strip().lower()
 # RRF 平滑常数，经验值 60
 _RRF_K = 60
+
+logger = logging.getLogger(__name__)
+
+# import 期解析出的「默认值」，用于判断模块全局是否被显式修改（patch）。
+_HYBRID_ENABLED_DEFAULT = _HYBRID_ENABLED
+_NAMED_SUBJECT_MODE_DEFAULT = _NAMED_SUBJECT_MODE
+_RERANK_MODEL_DEFAULT = _RERANK_MODEL
+
+
+def _resolve_hybrid_enabled() -> bool:
+    env_val = os.environ.get("RAG_HYBRID")
+    if env_val is None or _HYBRID_ENABLED != _HYBRID_ENABLED_DEFAULT:
+        return _HYBRID_ENABLED
+    return env_val.lower() not in ("0", "false", "no")
+
+
+def _resolve_named_subject_mode() -> str:
+    env_val = os.environ.get("RAG_NAMED_SUBJECT_MODE")
+    if env_val is None or _NAMED_SUBJECT_MODE != _NAMED_SUBJECT_MODE_DEFAULT:
+        return _NAMED_SUBJECT_MODE
+    return env_val.strip().lower()
+
+
+def _resolve_rerank_model() -> str:
+    env_val = os.environ.get("RAG_RERANK_MODEL")
+    if env_val is None or _RERANK_MODEL != _RERANK_MODEL_DEFAULT:
+        return _RERANK_MODEL
+    return env_val
 
 _retriever_cache: dict = {}
 _reranker_cache: dict = {}
@@ -352,7 +386,7 @@ def retrieve(
         vector_hits = [hit for hit in vector_hits if hit['idx'] in allowed][:pool]
 
     if use_lexical is None:
-        use_lexical = _HYBRID_ENABLED
+        use_lexical = _resolve_hybrid_enabled()
     lexical_hits: List[Tuple[int, float]] = []
     if use_lexical:
         try:
@@ -363,7 +397,7 @@ def retrieve(
                 lexical_hits = [(idx, score) for idx, score in lexical_hits
                                 if not store._docs[idx].get('metadata', {}).get('historical_only')]
         except Exception as e:  # pragma: no cover - 词面索引异常不应影响问答
-            print(f"[retriever] lexical search failed, fallback to vector-only: {e}")
+            logger.warning("词面检索失败，回退纯向量检索: %s", e)
 
     merged = _fuse(vector_hits, lexical_hits, store, limit=pool)
     # Lexical candidates must obey the same temporal policy as vector candidates.
@@ -389,13 +423,14 @@ def retrieve(
     # 情报也能被优先命中，而非只能作为宽泛兜底。
     # hard 模式用于复现旧行为（pre-10-23）：旧实现没有文本推导，raw 块不会被
     # 识别为命名主体，故 hard 模式下不传词表（不推导），保证可精确复现。
-    subj_lexicon = None if _NAMED_SUBJECT_MODE == "hard" else lexicon
+    subj_mode = _resolve_named_subject_mode()
+    subj_lexicon = None if subj_mode == "hard" else lexicon
     specific = [r for r in merged
                 if _matches_named_subject(query, r.get('metadata') or {}, r.get('text', ''), subj_lexicon)
                 and (not historical_question or
                      str((r.get('metadata') or {}).get('source_year', '')) in requested_years)]
-    if specific and _NAMED_SUBJECT_MODE != "none":
-        if _NAMED_SUBJECT_MODE == "hard":
+    if specific and subj_mode != "none":
+        if subj_mode == "hard":
             # 旧行为（2026-10-13 前）：命名主体直接替换整个候选池。
             merged = specific
         else:
@@ -430,10 +465,11 @@ def retrieve(
     return out
 
 
-def _get_reranker(model_name: str = _RERANK_MODEL):
+def _get_reranker(model_name: Optional[str] = None):
     """加载 CrossEncoder 重排序模型,失败返回 None。"""
     if CrossEncoder is None:
         return None
+    model_name = model_name or _resolve_rerank_model()
     if model_name in _reranker_cache:
         return _reranker_cache[model_name]
     try:
@@ -441,7 +477,7 @@ def _get_reranker(model_name: str = _RERANK_MODEL):
         _reranker_cache[model_name] = model
         return model
     except Exception as e:
-        print(f"[retriever] reranker unavailable ({model_name}): {e}")
+        logger.warning("重排序模型不可用 (%s): %s", model_name, e)
         _reranker_cache[model_name] = None
         return None
 
@@ -468,14 +504,14 @@ def _rerank(query: str, candidates: List[Dict[str, Any]], top_k: int,
     if not candidates:
         return []
 
-    model = _get_reranker(rerank_model or _RERANK_MODEL)
+    model = _get_reranker(rerank_model or _resolve_rerank_model())
     scores = None
     if model is not None:
         pairs = [(query, c.get("text", "")) for c in candidates]
         try:
             scores = model.predict(pairs)
         except Exception as e:
-            print(f"[retriever] rerank failed, fallback to hybrid: {e}")
+            logger.warning("重排序失败，回退混合打分: %s", e)
             scores = None
 
     for i, c in enumerate(candidates):

@@ -14,9 +14,12 @@
 """
 import base64
 import io
+import logging
 import os
 import threading
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 try:
     from PIL import Image
@@ -47,7 +50,8 @@ def _decode_image(image_base64: str) -> Optional["Image.Image"]:
     try:
         raw = base64.b64decode(data)
         return Image.open(io.BytesIO(raw)).convert("RGB")
-    except Exception:
+    except Exception as e:
+        logger.warning("图片 base64 解码失败: %s", e)
         return None
 
 
@@ -152,6 +156,7 @@ def detect_disease_regions(image_base64: str) -> Dict[str, Any]:
         result["count"] = len(boxes)
         result["success"] = True
     except Exception as e:  # pragma: no cover
+        logger.exception("YOLO 检测失败")
         result["error"] = f"YOLO 检测失败: {e}"
 
     return result
