@@ -7,11 +7,14 @@
     embeddings.npy            # (N, D) float32 归一化向量
 """
 import json
+import logging
 import os
 import threading
 from typing import List, Dict, Any, Optional
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 _EMBEDDING_FILENAME = "embeddings.npy"
 _DOCS_FILENAME = "documents.jsonl"
@@ -62,7 +65,10 @@ class LocalVectorStore:
                 with open(model_path, encoding="utf-8") as f:
                     model_info = json.load(f)
                     if model_info.get("embed_model") != self.embed_model:
-                        print(f"Warning: Embedding model mismatch. Stored: {model_info.get('embed_model')}, Current: {self.embed_model}")
+                        logger.warning(
+                            "Embedding 模型不一致，旧索引可能无法正确检索。Stored: %s, Current: %s",
+                            model_info.get("embed_model"), self.embed_model,
+                        )
 
     def count(self) -> int:
         return len(self._docs)
@@ -132,7 +138,7 @@ class LocalVectorStore:
             # Rebuild vectors
             if new_docs:
                 # We need to recompute embeddings - for now just mark as needing rebuild
-                print("Warning: Delete requires rebuild of embeddings. Use rebuild() method.")
+                logger.warning("Delete 需要重建向量，请改用 rebuild()；本次删除未生效。")
                 return False
 
             self._docs = new_docs

@@ -3,12 +3,15 @@
 统一封装对底层大模型的同步调用,并对无可用模型时提供启发式回退。
 """
 import json
+import logging
 import re
 from typing import Dict, Any, List, Optional
 
 from app.services.ai.manager import get_sync_manager
 from app.services.rag.prompt import build_rag_context, DIAGNOSIS_SYSTEM_PROMPT_TEMPLATE
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 _ASSESS_SYSTEM = """你是"AI赋农"的农业病虫害智能问诊助手。请根据已知信息判断是否足以给出辅助判断。
@@ -45,7 +48,7 @@ def _call_llm(messages: List[Dict[str, str]], system_prompt: str,
         return provider.chat(messages, system_prompt=system_prompt,
                              temperature=temperature, max_tokens=max_tokens)
     except Exception as e:
-        print(f"[diagnosis] LLM call failed: {e}")
+        logger.warning("问诊 LLM 调用失败: %s", e, exc_info=True)
         return None
 
 

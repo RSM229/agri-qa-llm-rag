@@ -1,4 +1,5 @@
 """文档处理和导入模块"""
+import logging
 import os
 import json
 import uuid
@@ -14,6 +15,8 @@ from app.services.rag.indexer import (
 )
 from app.services.rag.vector_store import LocalVectorStore
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentProcessor:
@@ -339,7 +342,8 @@ class KnowledgeImporter:
                 embeddings=embeddings,
             )
         except Exception as e:
-            print(f"Error adding to vector index: {e}")
+            # 写入向量索引失败会让知识只进数据库、检索不到（静默退化），必须留痕。
+            logger.warning("知识写入向量索引失败（该条目可能检索不到）: %s", e, exc_info=True)
 
     def update_knowledge(self, knowledge_id: str, updates: Dict[str, Any]) -> bool:
         """更新知识条目并同步向量索引"""

@@ -599,7 +599,7 @@ async def transcribe_audio(
             local_asr = LocalASRProvider()
             text = await run_in_threadpool(local_asr.recognize, audio_bytes, dialect=dialect)
         except Exception as e:
-            print(f"Local ASR error: {e}")
+            logger.warning("本地方言 ASR(%s) 识别失败: %s", dialect, e, exc_info=True)
 
     # 通用语音识别：纯本地模式下不调用云端，只用本地模型（非方言音频也走同一套）
     if not text and cloud_allowed() and settings.DASHSCOPE_API_KEY:
@@ -607,7 +607,7 @@ async def transcribe_audio(
             provider = get_voice_provider(voice_provider)
             text = await provider.speech_to_text(audio_bytes)
         except Exception as e:
-            print(f"Voice provider error: {e}")
+            logger.warning("云端语音识别失败: %s", e, exc_info=True)
 
     if not text and audio_bytes and dialect not in ("yue", "hakka"):
         # 允许非方言场景也走本地 ASR（默认按粤语模型，本地方言模型亦可识别普通话）
@@ -615,7 +615,7 @@ async def transcribe_audio(
             from app.services.ai.local_asr import LocalASRProvider
             text = await run_in_threadpool(LocalASRProvider().recognize, audio_bytes, dialect="mandarin")
         except Exception as e:
-            print(f"Local ASR fallback error: {e}")
+            logger.warning("本地通用 ASR 识别失败: %s", e, exc_info=True)
 
     if not text:
         raise HTTPException(status_code=422, detail="本地语音识别未能识别出内容，请使用文字输入或换一段更清晰的录音。")
@@ -732,7 +732,7 @@ def start_diagnosis(
                     f"置信度 {float(cls.get('confidence', 0)):.0%}({confidence_level(float(cls.get('confidence', 0)))})"
                 )
         except Exception as e:
-            print(f"diagnosis local image error: {e}")
+            logger.warning("问诊本地图像分析失败: %s", e, exc_info=True)
 
     storage.update_diagnosis(
         diagnosis.id,

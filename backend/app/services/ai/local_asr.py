@@ -270,7 +270,12 @@ def asr_status() -> dict:
 
     root = _asr_root()
     model_dirs = {name: any(os.path.isdir(path) for path in paths) for name, paths in _MODEL_DIRS.items()}
-    model_dirs["hakka"] = os.path.isfile(os.path.join(_hakka_root(), "config.json"))
+    # 客家话有两条加载路径：transformers(config.json) 或 faster-whisper(ct2 model.bin)。
+    # 任一存在即可用，否则健康检查会误报「不可用」而实际走 ct2 引擎能识别。
+    model_dirs["hakka"] = (
+        os.path.isfile(os.path.join(_hakka_root(), "config.json"))
+        or os.path.isfile(os.path.join(settings.LOCAL_HAKKA_CT2_ROOT, "model.bin"))
+    )
     return {
         "funasr": funasr_ok,
         "torchaudio": torchaudio_ok,

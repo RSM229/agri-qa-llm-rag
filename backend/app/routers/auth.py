@@ -293,9 +293,9 @@ async def _send_sms(phone: str, code: str) -> bool:
         except Exception as exc:  # noqa: BLE001
             logger.error("SMS gateway exception: %s", exc)
             return False
-    # 开发模式：打印到日志，便于本地联调
+    # 开发模式（未配置短信网关）：仅记录到日志，便于本地联调。
+    # 注意：验证码属敏感信息，只走 logger，不再额外 print 到标准输出。
     logger.info("[DEV SMS] phone=%s code=%s", phone, code)
-    print(f"[DEV SMS] 验证码 phone={phone} code={code}")
     return True
 
 
