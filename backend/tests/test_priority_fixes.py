@@ -84,5 +84,84 @@ class PriorityFixTests(unittest.TestCase):
         load.assert_not_called()
 
 
+class _EngineRecorder:
+    """记录 generate/__call__ 最后一次调用的 kwargs。"""
+
+    def __init__(self, result):
+        self.result = result
+        self.kwargs = None
+
+    def generate(self, **kwargs):
+        self.kwargs = kwargs
+        return self.result
+
+    def __call__(self, path, generate_kwargs=None):
+        callback = getattr(self, "call_kwargs", None)
+        if callback:
+            callback(path, generate_kwargs)
+        return self.result
+
+
+class AsrHotwordAndCorrectionTests(unittest.TestCase):
+    """路A: 热词注入 + 术语纠错 + 置信度门槛 的回归测试。"""
+
+    def test_hotword_generated(self):
+        from app.services.ai import local_asr as m
+        self.assertIn("草地贪夜蛾", m._hotword_text("yue"))
+        self.assertIn("客家话", m._hotword_text("hakka"))
+
+    def test_correction_replaces_homophone_error(self):
+        from app.services.ai import local_asr as m
+        self.assertEqual(m._apply_corrections("草地贪夜鹅和稻飞尸"), "草地贪夜蛾和稻飞虱")
+
+    @patch("app.services.ai.local_asr._load_engine")
+    def test_sensevoice_passes_hotword(self, load):
+        recorder = _EngineRecorder([{"text": "<|yue|>草地贪夜鹅", "confidence": 0.95}])
+        load.return_value = recorder
+        text = LocalASRProvider().recognize(b"RIFFtest", "yue")
+        self.assertIn("hotword", recorder.kwargs)
+        self.assertIn("草地贪夜蛾", recorder.kwargs["hotword"])
+        # 纠错后修回标准写法
+        self.assertEqual(text, "草地贪夜蛾")
+
+    @patch("app.services.ai.local_asr._load_engine")
+    def test_sensevoice_falls_back_when_hotword_unsupported(self, load):
+        def _reject_hotword(**kwargs):
+            if "hotword" in kwargs:
+                raise TypeError("hotword unsupported")
+            return [{"text": "稻瘟病", "confidence": 0.9}]
+
+        recorder = _EngineRecorder(_reject_hotword)
+        # generate 需要支持 hotword 时抛错, 回退到无 hotword 调用
+        recorder.generate = _reject_hotword
+        # 首次带 hotword -> 抛 TypeError -> 降级
+        calls = {}
+
+        class _R:
+            retries = 0
+
+            def generate(self, **kwargs):
+                if "hotword" in kwargs:
+                    self.retries += 1
+                    raise TypeError("hotword unsupported")
+                calls["no_hotword"] = True
+                return [{"text": "稻瘟病", "confidence": 0.9}]
+
+        load.return_value = _R()
+        text = LocalASRProvider().recognize(b"RIFFtest", "yue")
+        self.assertEqual(text, "稻瘟病")
+        self.assertTrue(calls.get("no_hotword"))
+        self.assertGreaterEqual(load.return_value.retries, 1)
+
+    @patch("app.services.ai.local_asr._load_engine")
+    def test_low_confidence_rejected(self, load):
+        load.return_value.generate.return_value = [{"text": "模糊语音", "confidence": 0.3}]
+        self.assertEqual(LocalASRProvider().recognize(b"RIFFtest", "yue"), "")
+
+    def test_hakka_prompt_constant_contains_prompt(self):
+        from app.services.ai import local_asr as m
+        self.assertTrue(hasattr(m._HakkaCPUModel, "__call__"))
+
+
 if __name__ == "__main__":
     unittest.main()

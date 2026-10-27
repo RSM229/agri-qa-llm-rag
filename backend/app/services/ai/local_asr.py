@@ -42,6 +42,52 @@ _MODEL_DIRS = {
     ],
 }
 
+# 农业领域热词（context biasing）
+# 来源: datasets/speech/seed_transcripts.jsonl 抽取的高频专名/术语 + 知识库常见防治对象。
+# ASR 对专名/生僻化学农药最多同音替换(如"草地贪夜蛾"->"草地贪夜鹅")，热词提示可显著压 CER。
+_AGRICULTURE_HOTWORDS = [
+    "草地贪夜蛾", "稻纵卷叶螟", "稻飞虱", "白背飞虱", "褐飞虱",
+    "稻瘟病", "小麦条锈病", "白叶枯病", "纹枯病", "赤霉病",
+    "玉米螟", "二化螟", "棉铃虫", "菜青虫", "小菜蛾", "蚜虫", "红蜘蛛",
+    "氟啶虫胺腈", "呋虫胺", "氯虫苯甲酰胺", "吡虫啉", "阿维菌素",
+    "杀虫剂", "杀菌剂", "除草剂", "绿色防控", "统防统治",
+    "虫口夺粮", "植物检疫", "有害生物", "抗药性", "测土配方", "轮作",
+]
+
+
+def _hotword_text(dialect: str) -> str:
+    """生成热词提示串：whisper 系走 initial_prompt，SenseVoice 走 hotword 参数。"""
+    words = "、".join(_AGRICULTURE_HOTWORDS)
+    if dialect == "hakka":
+        return "客家话农业问答。关注词：%s" % words
+    return "农业病虫害防治问答。关注词：%s" % words
+
+
+# ASR 转写后纠错：{识别错误写法: 正确写法}（整词替换，按长词优先）。
+# 说明: 当前为种子级样例映射，等真实录音对齐后应依据
+# datasets/speech/aligned_transcripts.jsonl 中 cer>0.15 的 (asr_text vs 参考文本)
+# 逐条扩充，切勿凭空堆词表。
+_ASR_CORRECTIONS = {
+    "草地贪夜鹅": "草地贪夜蛾",
+    "稻飞尸": "稻飞虱",
+    "稻温病": "稻瘟病",
+}
+
+
+def _apply_corrections(text: str) -> str:
+    """按长词优先对转写文本做术语纠错。"""
+    if not text:
+        return text
+    for wrong, right in sorted(_ASR_CORRECTIONS.items(), key=lambda kv: -len(kv[0])):
+        if wrong != right:
+            text = text.replace(wrong, right)
+    return text
+
+
+# 转写置信度: SenseVoice 返回的 dict 含 confidence 字段(0~1)。
+# 低于该值视为低置信, 由调用方提示用户重说, 避免错误文本污染问答。
+_ASR_MIN_CONFIDENCE = 0.5
+
 
 def _hakka_root() -> str:
     return settings.LOCAL_HAKKA_MODEL_ROOT or os.path.join(
@@ -64,11 +110,15 @@ class _HakkaCPUModel:
 
     def __call__(self, path: str, generate_kwargs=None):
         kwargs = generate_kwargs or {}
+        # 热词提示: faster-whisper 的 initial_prompt 会引导解码偏向农业专名,
+        # 对"草地贪夜蛾/稻飞虱"等低频词显著降低同音替换。
+        prompt = _hotword_text("hakka")
         with self.lock:
             segments, _ = self.model.transcribe(
                 path, language="zh", beam_size=settings.LOCAL_HAKKA_BEAM_SIZE,
                 temperature=0.0, condition_on_previous_text=False, vad_filter=True,
                 max_new_tokens=kwargs.get("max_new_tokens", 128),
+                initial_prompt=prompt,
             )
             return {"text": "".join(segment.text for segment in segments).strip()}
 
@@ -232,12 +282,29 @@ class LocalASRProvider:
                     "language": "zh", "task": "transcribe", "max_new_tokens": 128,
                 })
             else:
-                result = engine.generate(input=tmp_path, batch_size_s=300,
-                                         language="yue" if dialect == "yue" else "zh", use_itn=True)
+                # SenseVoice 热词提示: 新版 funasr 的 generate 支持 hotword 参数
+                # (引导解码偏向农业专名)。老版本不支持时捕获 TypeError 后降级重试,
+                # 避免热词增强阻断整个识别链路。
+                try:
+                    result = engine.generate(input=tmp_path, batch_size_s=300,
+                                             language="yue" if dialect == "yue" else "zh",
+                                             use_itn=True, hotword=_hotword_text(dialect))
+                except TypeError:
+                    result = engine.generate(input=tmp_path, batch_size_s=300,
+                                             language="yue" if dialect == "yue" else "zh",
+                                             use_itn=True)
             if not result:
                 return ""
             first = result[0] if isinstance(result, list) else result
-            return _clean_text(first.get("text") or "")
+            text = _clean_text(first.get("text") or "")
+            # 低置信度拦截: 识别结果不可靠时返回空, 由上层提示用户重说。
+            conf = first.get("confidence")
+            if isinstance(conf, (int, float)) and conf < _ASR_MIN_CONFIDENCE:
+                _logger.warning("ASR 置信度 %.2f 低于阈值 %.2f, 判定为低置信识别",
+                                conf, _ASR_MIN_CONFIDENCE)
+                return ""
+            # 转写后纠错: 农业术语"同音字漂移"修回标准写法（仅本地规则，不引入额外推理）
+            return _apply_corrections(text)
         except Exception as exc:  # 静默失败会让前端只看到"未识别"，排查困难
             _logger.warning("本地 ASR 识别失败(%s): %s", suffix, exc)
             return ""
