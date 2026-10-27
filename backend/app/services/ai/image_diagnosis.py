@@ -103,8 +103,10 @@ def diagnose_image_integrated(image_base64: str, top_k: int = 3) -> Dict[str, An
 
     # 2) YOLO 无命中时, 用 GradCAM 注意力定位疾病区域 (深度集成第二通道)
     candidate_boxes: List[Dict[str, Any]] = list(result["yolo"]["boxes"])
-    result["attention"]["available"] = True
     if not candidate_boxes:
+        # 仅当实际执行了 GradCAM 时, attention 通道才标记为"已启用/已使用"。
+        # 原实现无条件 available=True, 在 YOLO 命中时也会误导前端以为已做注意力定位。
+        result["attention"]["available"] = True
         attention_result = localize_disease_regions(img)
         attention_boxes = attention_result.get("boxes", [])
         result["attention"]["count"] = attention_result.get("count", 0)
@@ -164,18 +166,27 @@ def diagnose_image_integrated(image_base64: str, top_k: int = 3) -> Dict[str, An
             result["error"] = cls.get("error", "本地图像分类失败")
             return result
 
-    # 关注区域可视化：YOLO 命中就在原图上画框，否则退回 GradCAM 热力图叠加。
-    # 统一在后端渲染成一张图交给前端，省掉前端做原图尺寸换算与缩放对齐。
+    # 关注区域可视化：与最终诊断类型保持一致，避免展示被放弃的低置信框误导用户。
+    #   - 区域诊断(YOLO 源): 画 YOLO 框
+    #   - 区域诊断(注意力源): 用 GradCAM 热力图叠加
+    #   - 全局诊断: 不展示被放弃的低置信 YOLO 框（那些框未参与最终结论），前端展示原图
     try:
-        if result["yolo"]["count"]:
-            result["overlay_image"] = draw_region_boxes(img, result["yolo"]["boxes"])
+        if result["diagnosis_type"] == "local_region":
+            if result.get("region_source") == "yolo":
+                result["overlay_image"] = draw_region_boxes(img, result["yolo"]["boxes"])
+            else:
+                result["overlay_image"] = result["attention"].get("heatmap_image", "")
         else:
-            result["overlay_image"] = result["attention"].get("heatmap_image", "")
+            result["overlay_image"] = ""
     except Exception as e:
         logger.warning("生成关注区域可视化失败: %s", e)
 
     result["regions"] = regions_detail
     result["confidence_level"] = confidence_level(result.get("confidence", 0.0))
+    # 低置信度兜底: 图像侧也与文本侧严格护栏对齐——最终置信度低于"中"阈值时
+    # 标记 low_confidence, 供前端提示与 summarize_integrated 附加免责说明, 避免把
+    # 低置信识别当作确定诊断误导用户。
+    result["low_confidence"] = result.get("confidence", 0.0) < 0.5
     result["success"] = True
     return result
 
@@ -215,5 +226,10 @@ def summarize_integrated(result: Dict[str, Any]) -> str:
         parts.append(
             f"未检测到明显病害区域，图片全局识别为作物={crop}，病虫害={disease}，"
             f"置信度={conf*100:.1f}%({level})"
+        )
+    if result.get("low_confidence"):
+        parts.append(
+            "注意：图像识别置信度较低，以上结论仅供参考，建议结合田间实际症状"
+            "并咨询农技人员确认，不要据此单独用药"
         )
     return "；".join(parts)

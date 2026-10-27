@@ -105,7 +105,10 @@ def detect_disease_regions(image_base64: str) -> Dict[str, Any]:
     }
 
     if not result["available"]:
-        result["error"] = "未安装 ultralytics，无法使用 YOLO 检测"
+        if not os.path.exists(YOLO_WEIGHTS):
+            result["error"] = "未找到训练好的病害检测权重(cropdisease_yolo.pt)，已退回 GradCAM 定位"
+        else:
+            result["error"] = "未安装 ultralytics，无法使用 YOLO 检测"
         return result
 
     try:

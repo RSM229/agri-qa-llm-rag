@@ -205,7 +205,7 @@ def classify_image(image_base64: str, top_k: int = 3) -> Dict[str, Any]:
 
 def localize_disease_regions(
     img: "Image.Image",
-    top_conf: float = 0.6,
+    quantile: float = 0.6,
     min_frac: float = 0.02,
     max_boxes: int = 3,
 ) -> Dict[str, Any]:
@@ -213,6 +213,9 @@ def localize_disease_regions(
 
     基于 MobileNetV3 最后一层特征图对预测类别的梯度生成热力图,
     对热力图做阈值 + 连通域分析得到候选区域框 (坐标映射回原图)。
+
+    quantile: 热力值分位阈值(0~1), 高于该分位的响应才视为候选区域, 而非"置信度阈值"。
+              默认 0.6 表示取热力值第 60 分位以上区域, 过滤背景噪声。
 
     返回: {
       success, boxes: [{x1,y1,x2,y2,w,h,confidence,source:"attention"}],
@@ -277,7 +280,7 @@ def localize_disease_regions(
 
         cam_np = cam.detach().cpu().numpy()  # [H,W]
         H, W = cam_np.shape
-        thr = float(np.quantile(cam_np, top_conf))
+        thr = float(np.quantile(cam_np, quantile))
         mask = (cam_np > max(thr, 1e-4)).astype(np.uint8)
 
         lab, n = ndi.label(mask)

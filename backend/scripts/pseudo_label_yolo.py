@@ -98,7 +98,7 @@ def generate(args):
             continue
 
         res = localize_disease_regions(
-            img, top_conf=args.top_conf, min_frac=args.min_frac, max_boxes=args.max_boxes,
+            img, quantile=args.quantile, min_frac=args.min_frac, max_boxes=args.max_boxes,
         )
         boxes = [b for b in res.get("boxes", []) if b.get("confidence", 0) >= args.min_conf]
         if not boxes:
@@ -156,7 +156,7 @@ def main():
     parser.add_argument("--source", choices=("ip102", "pvpd"), default="ip102")
     parser.add_argument("--split", default="train", help="IP102 分片: train/val/test")
     parser.add_argument("--max-samples", type=int, default=0, help="限制处理张数(0=全量, CPU 建议 <=3000)")
-    parser.add_argument("--top-conf", type=float, default=0.6, help="GradCAM 阈值(越高框越聚焦)")
+    parser.add_argument("--quantile", type=float, default=0.6, help="GradCAM 热力值分位阈值(0~1, 越高框越聚焦)")
     parser.add_argument("--min-conf", type=float, default=0.4, help="伪框最低置信度")
     parser.add_argument("--min-frac", type=float, default=0.02, help="框最小面积占比")
     parser.add_argument("--max-boxes", type=int, default=3, help="单图最多保留框数")
