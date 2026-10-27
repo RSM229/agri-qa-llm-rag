@@ -7,11 +7,11 @@ export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(localStorage.getItem('token'))
   const user = ref<User | null>(null)
   const settings = ref<ChatSettings>({
-    text_provider: 'deepseek',
-    model: 'deepseek-chat',
+    text_provider: 'local',
+    model: 'qwen2.5:latest',
     temperature: 0.7,
-    max_tokens: 2048,
-    auto_fallback: true,
+    max_tokens: 700,
+    auto_fallback: false,
   })
 
   const isLoggedIn = computed(() => !!token.value)

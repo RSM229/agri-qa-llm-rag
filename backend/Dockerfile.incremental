@@ -1,0 +1,8 @@
+# 本机已有完整运行镜像时使用；新机器使用标准 Dockerfile 全量构建。
+ARG BASE_IMAGE=rag-backend:base-20260930
+FROM ${BASE_IMAGE}
+WORKDIR /app
+COPY requirements-asr.txt ./
+RUN --mount=type=bind,from=asr_wheels,target=/wheels \
+    pip install --no-cache-dir --no-index --find-links=/wheels -r requirements-asr.txt
+COPY . .

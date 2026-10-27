@@ -1,0 +1,148 @@
+"""YOLO 病虫害检测服务 (基于 Ultralytics YOLO11)。
+
+用于与 MobileNetV3 深度集成:
+  - 先由 YOLO 检测图像中的疑似病害区域 (边界框)
+  - 再由 MobileNetV3 对每个区域 / 全局进行分类
+
+模型权重 (首次调用自动下载):
+  backend/data/image_model/yolo11n.pt
+
+依赖(可选): ultralytics, torch, pillow。未安装时优雅降级。
+"""
+import base64
+import io
+import os
+import threading
+from typing import Any, Dict, List, Optional
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None
+
+_MODEL_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "image_model")
+)
+YOLO_WEIGHTS = os.path.join(_MODEL_DIR, "yolo11n.pt")
+YOLO_MODEL_NAME = "yolo11n"  # Ultralytics 自动下载的权重名
+
+# 检测阈值
+_MIN_CONF = 0.30        # 低于该置信度的检测框忽略
+_MAX_DET = 5            # 单图最多保留的检测框数量
+
+_yolo_lock = threading.Lock()
+_cached_model = None
+
+
+def _decode_image(image_base64: str) -> Optional["Image.Image"]:
+    if Image is None:
+        return None
+    data = image_base64
+    if "," in data and data.strip().startswith("data:"):
+        data = data.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(data)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    except Exception:
+        return None
+
+
+def _load_yolo():
+    """加载(或下载) YOLO 模型并缓存。"""
+    global _cached_model
+    if _cached_model is not None:
+        return _cached_model
+
+    with _yolo_lock:
+        if _cached_model is not None:
+            return _cached_model
+
+        from ultralytics import YOLO
+
+        # 传入完整路径: 不存在时 Ultralytics 会基于文件名自动下载到这里
+        model = YOLO(YOLO_WEIGHTS)
+        _cached_model = model
+        return _cached_model
+
+
+def yolo_available() -> bool:
+    """YOLO 功能是否可用 (ultralytics + torch 已安装)。"""
+    try:
+        from ultralytics import YOLO  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def detect_disease_regions(image_base64: str) -> Dict[str, Any]:
+    """YOLO 检测图像中的疑似病害区域。
+
+    返回: {
+      success, available, error,
+      boxes: [{x1,y1,x2,y2,w,h,confidence,label,class_id}],
+      count
+    }
+    """
+    result: Dict[str, Any] = {
+        "success": False,
+        "available": yolo_available(),
+        "error": None,
+        "boxes": [],
+        "count": 0,
+    }
+
+    if not result["available"]:
+        result["error"] = "未安装 ultralytics，无法使用 YOLO 检测"
+        return result
+
+    try:
+        img = _decode_image(image_base64)
+        if img is None:
+            result["error"] = "图片无法解析"
+            return result
+
+        model = _load_yolo()
+        preds = model.predict(
+            img,
+            conf=_MIN_CONF,
+            max_det=_MAX_DET,
+            verbose=False,
+        )
+        if not preds:
+            result["success"] = True
+            return result
+
+        boxes_data = preds[0].boxes
+        if boxes_data is None or len(boxes_data) == 0:
+            result["success"] = True
+            return result
+
+        xyxy = boxes_data.xyxy.cpu().tolist()
+        confs = boxes_data.conf.cpu().tolist()
+        cls_ids = boxes_data.cls.cpu().tolist()
+        # Ultralytics 新版本将类别名称挂在 Results/模型对象上，不再挂在 Boxes 上。
+        names = getattr(preds[0], "names", None) or getattr(model, "names", {})
+
+        boxes: List[Dict[str, Any]] = []
+        for xy, c, cid in zip(xyxy, confs, cls_ids):
+            x1, y1, x2, y2 = [round(v, 1) for v in xy]
+            label = names.get(int(cid), str(int(cid)))
+            boxes.append({
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "w": round(x2 - x1, 1),
+                "h": round(y2 - y1, 1),
+                "confidence": round(float(c), 4),
+                "label": label,
+                "class_id": int(cid),
+            })
+
+        result["boxes"] = boxes
+        result["count"] = len(boxes)
+        result["success"] = True
+    except Exception as e:  # pragma: no cover
+        result["error"] = f"YOLO 检测失败: {e}"
+
+    return result

@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { sessionApi, chatApi } from '@/api'
+import { useAuthStore } from '@/stores/auth'
 import type { Session, Message } from '@/types'
 
 export const useChatStore = defineStore('chat', () => {
@@ -139,6 +140,17 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  // 经由 reactive 代理更新 metadata，确保不依赖后续正文追加也能触发重渲染
+  function updateMessageMetadata(sessionId: string, messageId: string, partial: Record<string, any>) {
+    const sessionMessages = messages.value[sessionId]
+    if (sessionMessages) {
+      const message = sessionMessages.find((m) => m.id === messageId)
+      if (message) {
+        message.metadata = { ...(message.metadata || {}), ...partial }
+      }
+    }
+  }
+
   async function sendMessageStream(
     sessionId: string,
     content: string,
@@ -150,6 +162,18 @@ export const useChatStore = defineStore('chat', () => {
       use_rag?: boolean
     }
   ) {
+    // 读取用户设置并透传给后端：让设置页的 RAG/Temperature/最大输出长度真正生效
+    const authStore = useAuthStore()
+    const s = authStore.settings
+    const streamOptions = {
+      text_provider: s.text_provider || 'local',
+      model: s.model || '',
+      temperature: s.temperature ?? 0.7,
+      max_tokens: s.max_tokens ?? 700,
+      use_rag: s.use_rag ?? true,
+      ...options,
+    }
+
     const userMessage: Message = {
       id: `msg-${Date.now()}`,
       session_id: sessionId,
@@ -181,17 +205,16 @@ export const useChatStore = defineStore('chat', () => {
       for await (const data of chatApi.streamChat({
         session_id: sessionId,
         content,
-        ...options,
+        ...streamOptions,
       })) {
         if (data.type === 'done') {
           isTyping.value = false
           return
         } else if (data.type === 'sources') {
-          assistantMessage.metadata = {
-            ...assistantMessage.metadata,
+          updateMessageMetadata(sessionId, assistantMessage.id, {
             retrieved_sources: data.sources,
             citations: data.citations || [],
-          }
+          })
         } else {
           if (data.content) {
             appendMessageContent(sessionId, assistantMessage.id, data.content)
@@ -207,6 +230,10 @@ export const useChatStore = defineStore('chat', () => {
       updateMessageContent(sessionId, assistantMessage.id, errorMsg)
     } finally {
       isTyping.value = false
+      // 流已结束但正文仍为空（后端 done 无内容等），避免留下空气泡
+      if (!assistantMessage.content) {
+        updateMessageContent(sessionId, assistantMessage.id, '未获取到回答，请重试。')
+      }
     }
   }
 

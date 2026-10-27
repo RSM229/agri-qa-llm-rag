@@ -20,7 +20,7 @@
         </el-form-item>
         <el-form-item label="分类">
           <el-select v-model="filters.category" placeholder="全部分类" clearable style="width: 180px">
-            <el-option v-for="c in categories.categories" :key="c" :label="c" :value="c" />
+            <el-option v-for="c in categories.categories" :key="c" :label="categoryLabel(c)" :value="c" />
           </el-select>
         </el-form-item>
         <el-form-item label="作物">
@@ -58,12 +58,12 @@
           <div class="knowledge-main">
             <h4>{{ k.title }}</h4>
             <div class="knowledge-meta">
-              <el-tag size="small" :type="getCategoryType(k.category)">{{ k.category }}</el-tag>
+              <el-tag size="small" :type="getCategoryType(k.category)">{{ categoryLabel(k.category) }}</el-tag>
               <el-tag size="small" v-if="k.crop">{{ k.crop }}</el-tag>
               <el-tag size="small" v-if="k.pest_disease">{{ k.pest_disease }}</el-tag>
-              <el-tag size="small" :type="getStatusType(k.status)">{{ k.status }}</el-tag>
+              <el-tag size="small" :type="getStatusType(k.status)">{{ statusLabel(k.status) }}</el-tag>
             </div>
-            <p class="knowledge-content">{{ k.content.substring(0, 120) }}...</p>
+            <p class="knowledge-content">{{ contentPreview(k.content) }}</p>
             <div class="knowledge-footer">
               <span>来源: {{ k.source || '未知' }}</span>
               <span>浏览: {{ k.view_count }}</span>
@@ -97,7 +97,7 @@
         </el-form-item>
         <el-form-item label="分类" prop="category">
           <el-select v-model="knowledgeForm.category" placeholder="请选择分类" style="width: 100%">
-            <el-option v-for="c in categories.categories" :key="c" :label="c" :value="c" />
+            <el-option v-for="c in categories.categories" :key="c" :label="categoryLabel(c)" :value="c" />
           </el-select>
         </el-form-item>
         <el-form-item label="作物" prop="crop">
@@ -138,10 +138,10 @@
     <el-dialog v-model="showDetailDialog" :title="detailKnowledge?.title || '知识详情'" width="800px">
       <div v-if="detailKnowledge" class="knowledge-detail">
         <div class="detail-meta">
-          <el-tag :type="getCategoryType(detailKnowledge.category)">{{ detailKnowledge.category }}</el-tag>
+          <el-tag :type="getCategoryType(detailKnowledge.category)">{{ categoryLabel(detailKnowledge.category) }}</el-tag>
           <el-tag v-if="detailKnowledge.crop">{{ detailKnowledge.crop }}</el-tag>
           <el-tag v-if="detailKnowledge.pest_disease">{{ detailKnowledge.pest_disease }}</el-tag>
-          <el-tag :type="getStatusType(detailKnowledge.status)">{{ detailKnowledge.status }}</el-tag>
+          <el-tag :type="getStatusType(detailKnowledge.status)">{{ statusLabel(detailKnowledge.status) }}</el-tag>
         </div>
         <div class="detail-info">
           <p><strong>来源：</strong>{{ detailKnowledge.source || '未知' }}</p>
@@ -232,6 +232,8 @@ import { useAuthStore } from '@/stores/auth'
 import { knowledgeApi } from '@/api'
 import { Reading, Plus, Search, Refresh, Edit, Delete, Loading } from '@element-plus/icons-vue'
 import AppTopbar from '@/components/AppTopbar.vue'
+import DOMPurify from 'dompurify'
+import { marked } from 'marked'
 
 const authStore = useAuthStore()
 const route = useRoute()
@@ -477,6 +479,15 @@ const getCategoryType = (cat: string) => {
   return types[cat] || 'info'
 }
 
+const categoryLabel = (category: string) => ({
+  disease: '病害', pest: '虫害', crop: '作物', treatment: '防治',
+  prevention: '预防', source: '资料来源', general: '综合知识',
+} as Record<string, string>)[category] || category
+
+const statusLabel = (status: string) => ({
+  published: '已发布', draft: '草稿', archived: '已归档',
+} as Record<string, string>)[status] || status
+
 const getStatusType = (status: string) => {
   const types: Record<string, 'success' | 'warning' | 'danger' | 'info'> = {
     published: 'success', draft: 'warning', archived: 'info',
@@ -485,11 +496,17 @@ const getStatusType = (status: string) => {
 }
 
 const formatContent = (content: string) => {
-  return content
-    .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\n\n/g, '</p><p>')
-    .replace(/\n/g, '<br>')
-    .replace(/^(.*)$/, '<p>$1</p>')
+  const readable = content
+    .replace(/^原始文件：.*$/gm, '')
+    .replace(/\[\[([^\]]+)\]\]/g, (_match, path: string) => path.split('/').pop()?.replace(/_[a-f0-9]+_摘要$/, '') || path)
+  return DOMPurify.sanitize(marked.parse(readable, { async: false }) as string)
+}
+
+const contentPreview = (content: string) => {
+  const readable = content.replace(/<!--[^]*?-->/g, '')
+  const document = new DOMParser().parseFromString(formatContent(readable), 'text/html')
+  const text = (document.body.textContent || '').replace(/\s+/g, ' ').trim()
+  return text.length > 120 ? `${text.slice(0, 120)}...` : text
 }
 </script>
 

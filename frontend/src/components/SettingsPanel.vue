@@ -6,17 +6,9 @@
     </div>
 
     <el-form label-position="top" class="settings-form">
-      <el-form-item label="文本对话服务商">
-        <el-select v-model="form.textProvider" style="width: 100%" @change="onProviderChange">
-          <el-option v-for="p in providers" :key="p.value" :label="p.label" :value="p.value" />
-        </el-select>
-      </el-form-item>
-
-      <el-form-item label="默认模型">
-        <el-select v-model="form.model" style="width: 100%">
-          <el-option v-for="m in modelOptions[form.textProvider]" :key="m" :label="m" :value="m" />
-        </el-select>
-      </el-form-item>
+      <el-alert type="info" :closable="false" show-icon
+        title="文本生成本地离线推理（Ollama · qwen2.5:latest）"
+        description="系统默认全本地运行，不调用任何云端大模型 API。" />
 
       <el-form-item label="Temperature（创造性）">
         <el-slider v-model="form.temperature" :min="0" :max="2" :step="0.1" show-input />
@@ -24,10 +16,6 @@
 
       <el-form-item label="最大输出长度">
         <el-input-number v-model="form.maxTokens" :min="256" :max="8192" :step="256" />
-      </el-form-item>
-
-      <el-form-item label="自动降级切换">
-        <el-switch v-model="form.autoFallback" />
       </el-form-item>
 
       <el-form-item label="RAG 知识检索">
@@ -70,11 +58,6 @@
       </template>
     </el-dialog>
 
-    <el-divider />
-
-    <div class="api-hint">
-      <p><el-icon><Key /></el-icon> API Key 在后端 <code>.env</code> 中配置</p>
-    </div>
   </aside>
 </template>
 
@@ -82,7 +65,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Setting, Download, Key, Lock, SwitchButton } from '@element-plus/icons-vue'
+import { Setting, Download, Lock, SwitchButton } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
@@ -96,11 +79,11 @@ const showPasswordDialog = ref(false)
 const changingPwd = ref(false)
 
 const form = reactive({
-  textProvider: 'deepseek',
-  model: 'deepseek-chat',
+  textProvider: 'local',
+  model: 'qwen2.5:latest',
   temperature: 0.7,
-  maxTokens: 2048,
-  autoFallback: true,
+  maxTokens: 700,
+  autoFallback: false,
   useRag: true,
 })
 
@@ -110,33 +93,12 @@ const pwdForm = reactive({
   confirmPassword: '',
 })
 
-const providers = [
-  { value: 'deepseek', label: 'DeepSeek（推荐）' },
-  { value: 'tongyi', label: '阿里通义' },
-  { value: 'zhipu', label: '智谱GLM' },
-  { value: 'openai', label: 'OpenAI（备用）' },
-]
-
-const modelOptions: Record<string, string[]> = {
-  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-  tongyi: ['qwen-turbo', 'qwen-max', 'qwen-vl-max'],
-  zhipu: ['glm-4-flash', 'glm-4-air', 'glm-4v-flash'],
-  openai: ['gpt-4o', 'gpt-4', 'gpt-3.5-turbo'],
-}
-
-const onProviderChange = () => {
-  const models = modelOptions[form.textProvider]
-  if (models && models.length > 0) {
-    form.model = models[0]
-  }
-}
-
 onMounted(async () => {
-  // 从用户设置加载
-  form.textProvider = authStore.settings.text_provider || 'deepseek'
-  form.model = authStore.settings.model || 'deepseek-chat'
+  // 从用户设置加载：服务商/模型固定为本地 Ollama，不读取历史云端取值
+  form.textProvider = 'local'
+  form.model = 'qwen2.5:latest'
   form.temperature = authStore.settings.temperature ?? 0.7
-  form.maxTokens = authStore.settings.max_tokens ?? 2048
+  form.maxTokens = authStore.settings.max_tokens ?? 700
   form.autoFallback = authStore.settings.auto_fallback ?? true
   form.useRag = authStore.settings.use_rag ?? true
 })
@@ -216,9 +178,4 @@ const handleLogout = () => {
 }
 .account-section .el-button { justify-content: flex-start; }
 
-.api-hint {
-  padding: 0 20px 20px;
-  font-size: 12px; color: #909399;
-}
-.api-hint code { background: #f5f7fa; padding: 2px 6px; border-radius: 4px; }
 </style>

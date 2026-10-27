@@ -375,7 +375,7 @@ const transcribeRecording = async () => {
       undefined,
       currentDialect.value === 'zh-CN' ? '' : currentDialect.value,
     )
-    if (result.text && !result.text.includes('暂不可用')) {
+    if (result.success && result.text?.trim()) {
       inputText.value = `${inputText.value}${inputText.value ? ' ' : ''}${result.text}`.trim()
       ElMessage.success('语音识别完成，请确认文字后发送')
     } else {

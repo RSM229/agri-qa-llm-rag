@@ -1,105 +1,169 @@
+import os
 import json
-import requests
+import httpx
+from typing import List, Dict, Any, Optional, AsyncGenerator
+from app.services.ai.provider import BaseProvider
 from app.config import settings
 
-SYSTEM_PROMPT = """你是一个专业的农业病虫害智能问答助手，专注于帮助农民解决农业生产中的病虫害问题。
 
-回答要求：
-1. 精准诊断，直击要害，避免泛泛而谈
-2. 简明扼要，控制在200字以内
-3. 重点突出，分点清晰，每项不超过2句话
-4. 语言通俗易懂，避免专业术语堆砌
+class DeepSeekProvider(BaseProvider):
+    def __init__(self, api_key: str = None, api_url: str = None, default_model: str = None):
+        self.api_key = api_key or settings.DEEPSEEK_API_KEY
+        self.api_url = api_url or settings.DEEPSEEK_API_URL
+        self.default_model = default_model or settings.DEEPSEEK_DEFAULT_MODEL
 
-你的职责：
-- 准确识别农作物病虫害
-- 提供科学的防治方法
-- 给出合理的施肥建议
-- 指导农药的正确使用
-- 提供农业种植技术咨询"""
-
-
-class DeepSeekProvider:
-    def __init__(self):
-        self.api_key = settings.DEEPSEEK_API_KEY
-        self.api_url = settings.DEEPSEEK_API_URL
-        self.default_model = settings.DEEPSEEK_DEFAULT_MODEL
-
-    def chat(self, messages: list, model: str = None) -> str:
         if not self.api_key:
-            raise ValueError("DeepSeek API Key 未配置")
+            raise ValueError("DEEPSEEK_API_KEY not configured")
 
-        deepseek_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
+        self.client = httpx.AsyncClient(timeout=60.0)
 
-        response = requests.post(
-            self.api_url,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            json={
-                "model": model or self.default_model,
-                "messages": deepseek_messages,
-                "temperature": 0.7,
-            },
-            timeout=60,
-        )
+    def _prepare_messages(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None
+    ) -> List[Dict[str, str]]:
+        prepared = []
+        if system_prompt:
+            prepared.append({"role": "system", "content": system_prompt})
+        prepared.extend(messages)
+        return prepared
 
-        response.raise_for_status()
-        data = response.json()
-        return data["choices"][0]["message"]["content"]
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+        **kwargs
+    ) -> str:
+        """Non-streaming chat"""
+        import asyncio
+        return asyncio.run(self._chat_async(messages, system_prompt, temperature, max_tokens, model))
 
-    def stream_chat(self, messages: list, model: str = None):
-        if not self.api_key:
-            yield json.dumps({"content": "演示模式：DeepSeek 服务未配置 API Key", "reasoning_content": ""})
-            yield "[DONE]"
-            return
-
-        deepseek_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
-        target_model = model or self.default_model
-
-        data = {
-            "model": target_model,
-            "messages": deepseek_messages,
-            "temperature": 0.7,
-            "stream": True,
+    async def _chat_async(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+    ) -> str:
+        payload = {
+            "model": model or self.default_model,
+            "messages": self._prepare_messages(messages, system_prompt),
+            "temperature": temperature,
+            "stream": False,
         }
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
 
         headers = {
-            "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
         }
 
-        try:
-            with requests.post(self.api_url, headers=headers, json=data, stream=True, timeout=120) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if line:
-                        line_str = line.decode("utf-8")
-                        if line_str.startswith("data: "):
-                            line_str = line_str[6:]
-                        if line_str == "[DONE]":
-                            yield "[DONE]"
-                            break
-                        try:
-                            chunk = json.loads(line_str)
-                            if chunk.get("choices"):
-                                delta = chunk["choices"][0]["delta"]
-                                content = delta.get("content", "")
-                                reasoning_content = delta.get("reasoning_content", "")
-                                if content or reasoning_content:
-                                    yield json.dumps({"content": content, "reasoning_content": reasoning_content})
-                        except json.JSONDecodeError:
-                            continue
-        except Exception as e:
-            yield json.dumps({"content": f"对话错误: {str(e)}", "reasoning_content": ""})
-            yield "[DONE]"
+        response = await self.client.post(self.api_url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+
+        return data["choices"][0]["message"]["content"]
+
+    async def stream_chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+        **kwargs
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Streaming chat"""
+        payload = {
+            "model": model or self.default_model,
+            "messages": self._prepare_messages(messages, system_prompt),
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        async with self.client.stream("POST", self.api_url, json=payload, headers=headers) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data_str = line[6:]
+                    if data_str.strip() == "[DONE]":
+                        yield {"type": "done"}
+                        break
+                    try:
+                        data = json.loads(data_str)
+                        delta = data["choices"][0]["delta"]
+                        content = delta.get("content", "")
+                        reasoning = delta.get("reasoning_content", "")
+                        if content or reasoning:
+                            yield {"type": "message", "content": content, "reasoning_content": reasoning}
+                    except json.JSONDecodeError:
+                        continue
+
+    async def close(self):
+        await self.client.aclose()
 
 
-def call_deepseek(messages: list[dict]) -> str:
-    provider = DeepSeekProvider()
-    return provider.chat(messages)
+# Sync wrapper for backward compatibility
+class DeepSeekSyncProvider:
+    def __init__(self, api_key: str = None, api_url: str = None, default_model: str = None):
+        self.api_key = api_key or settings.DEEPSEEK_API_KEY
+        self.api_url = api_url or settings.DEEPSEEK_API_URL
+        self.default_model = default_model or settings.DEEPSEEK_DEFAULT_MODEL
+        self.client = httpx.Client(timeout=60.0)
+
+    def _prepare_messages(self, messages, system_prompt=None):
+        prepared = []
+        if system_prompt:
+            prepared.append({"role": "system", "content": system_prompt})
+        prepared.extend(messages)
+        return prepared
+
+    def chat(self, messages, system_prompt=None, temperature=0.7, max_tokens=None, model=None):
+        payload = {
+            "model": model or self.default_model,
+            "messages": self._prepare_messages(messages, system_prompt),
+            "temperature": temperature,
+            "stream": False,
+        }
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        response = self.client.post(self.api_url, json=payload, headers=headers)
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
+
+    def vision(self, image_base64: str, prompt: str) -> str:
+        """Vision analysis using DeepSeek (if supported)"""
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}}
+            ]
+        }]
+        return self.chat(messages, temperature=0.3, max_tokens=2000)
+
+    def close(self):
+        self.client.close()
 
 
-def stream_deepseek(messages: list[dict], model: str = None):
-    provider = DeepSeekProvider()
-    return provider.stream_chat(messages, model)
+# Backward compatibility
+def call_deepseek(messages, system_prompt=None, temperature=0.7, max_tokens=2048):
+    provider = DeepSeekSyncProvider()
+    try:
+        return provider.chat(messages, system_prompt, temperature, max_tokens)
+    finally:
+        provider.close()

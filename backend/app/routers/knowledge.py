@@ -1,0 +1,352 @@
+from typing import Annotated, List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+from app.database import get_db
+from app.routers.auth import get_current_active_user, get_optional_user, require_role
+from app.services.storage_service import StorageService
+from app.services.rag.ingest import KnowledgeImporter
+from app.utils import to_iso
+
+router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
+
+
+class KnowledgeCreate(BaseModel):
+    title: str
+    content: str
+    category: str
+    crop: str = ""
+    pest_disease: str = ""
+    source: str = ""
+    source_url: str = ""
+    author: str = ""
+    status: str = "draft"
+
+
+class KnowledgeUpdate(BaseModel):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    category: Optional[str] = None
+    crop: Optional[str] = None
+    pest_disease: Optional[str] = None
+    source: Optional[str] = None
+    source_url: Optional[str] = None
+    author: Optional[str] = None
+    status: Optional[str] = None
+
+
+class KnowledgeResponse(BaseModel):
+    id: str
+    title: str
+    content: str
+    category: str
+    crop: Optional[str] = ""
+    pest_disease: Optional[str] = ""
+    source: Optional[str] = ""
+    source_url: Optional[str] = ""
+    author: Optional[str] = ""
+    status: str
+    version: int = 1
+    view_count: int = 0
+    created_by: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class BulkImportRequest(BaseModel):
+    directory: str
+    category: str = "general"
+    crop: str = ""
+    pest_disease: str = ""
+    source: str = ""
+
+
+@router.post("", response_model=KnowledgeResponse, dependencies=[Depends(require_role(["expert", "admin"]))])
+def create_knowledge(
+    knowledge: KnowledgeCreate,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    new_knowledge = storage.create_knowledge(
+        title=knowledge.title,
+        content=knowledge.content,
+        category=knowledge.category,
+        crop=knowledge.crop,
+        pest_disease=knowledge.pest_disease,
+        source=knowledge.source,
+        source_url=knowledge.source_url,
+        author=knowledge.author,
+        status=knowledge.status,
+        created_by=current_user["id"]
+    )
+    return _to_response(new_knowledge)
+
+
+@router.get("", response_model=List[KnowledgeResponse])
+def list_knowledge(
+    current_user: Annotated[Optional[dict], Depends(get_optional_user)],
+    db: Annotated[Session, Depends(get_db)],
+    category: Optional[str] = Query(None),
+    crop: Optional[str] = Query(None),
+    pest_disease: Optional[str] = Query(None),
+    keyword: Optional[str] = Query(None, max_length=100),
+    status: Optional[str] = Query(None),
+    skip: int = 0,
+    limit: int = 20
+):
+    storage = StorageService(db)
+    # 游客与普通用户只能看到已发布的
+    if not current_user or current_user["role"] == "user":
+        status = "published"
+
+    knowledge_list = storage.get_knowledge_list(
+        category=category,
+        crop=crop,
+        pest_disease=pest_disease,
+        keyword=keyword,
+        status=status,
+        skip=skip,
+        limit=limit
+    )
+    return [_to_response(k) for k in knowledge_list]
+
+
+@router.get("/categories")
+def get_categories(
+    current_user: Annotated[Optional[dict], Depends(get_optional_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    # 获取所有分类
+    from app.models.db_models import Knowledge
+    # 与面向用户的知识列表保持一致，避免草稿/损坏测试记录污染筛选项。
+    published = db.query(Knowledge).filter(Knowledge.status == "published")
+    categories = published.with_entities(Knowledge.category).distinct().all()
+    crops = published.with_entities(Knowledge.crop).filter(Knowledge.crop != "").distinct().all()
+    pests = published.with_entities(Knowledge.pest_disease).filter(Knowledge.pest_disease != "").distinct().all()
+
+    return {
+        "categories": [c[0] for c in categories if c[0]],
+        "crops": [c[0] for c in crops if c[0]],
+        "pest_diseases": [p[0] for p in pests if p[0]]
+    }
+
+
+@router.get("/{knowledge_id}", response_model=KnowledgeResponse)
+def get_knowledge(
+    knowledge_id: str,
+    current_user: Annotated[Optional[dict], Depends(get_optional_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    knowledge = storage.get_knowledge(knowledge_id)
+    if not knowledge:
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+
+    # 增加浏览计数
+    if (not current_user or current_user["role"] == "user") and knowledge.status != "published":
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+    knowledge.view_count += 1
+    db.commit()
+
+    return _to_response(knowledge)
+
+
+@router.get("/{knowledge_id}/versions")
+def list_knowledge_versions(
+    knowledge_id: str,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """查看知识条目的历史版本；普通用户只能查看已发布条目。"""
+    storage = StorageService(db)
+    knowledge = storage.get_knowledge(knowledge_id)
+    if not knowledge:
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+    if current_user["role"] == "user" and knowledge.status != "published":
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+    return [
+        {
+            "id": v.id, "knowledge_id": v.knowledge_id, "version": v.version,
+            "title": v.title, "content": v.content, "category": v.category,
+            "crop": v.crop, "pest_disease": v.pest_disease,
+            "source": v.source, "source_url": v.source_url, "author": v.author,
+            "status": v.status, "changed_by": v.changed_by,
+            "created_at": to_iso(v.created_at),
+        }
+        for v in storage.get_knowledge_versions(knowledge_id)
+    ]
+
+
+@router.put("/{knowledge_id}", response_model=KnowledgeResponse, dependencies=[Depends(require_role(["expert", "admin"]))])
+def update_knowledge(
+    knowledge_id: str,
+    update: KnowledgeUpdate,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    knowledge = storage.get_knowledge(knowledge_id)
+    if not knowledge:
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+
+    # 检查权限
+    if current_user["role"] != "admin" and knowledge.created_by != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Not authorized to update this knowledge")
+
+    updated = storage.update_knowledge(
+        knowledge_id, changed_by=current_user["id"], **update.model_dump(exclude_unset=True)
+    )
+    return _to_response(updated)
+
+
+@router.post("/{knowledge_id}/versions/{version_id}/restore", response_model=KnowledgeResponse,
+             dependencies=[Depends(require_role(["expert", "admin"]))])
+def restore_knowledge_version(
+    knowledge_id: str,
+    version_id: str,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """恢复历史版本；恢复前仍会自动保存当前内容，保证可再次回退。"""
+    storage = StorageService(db)
+    knowledge = storage.get_knowledge(knowledge_id)
+    version = storage.get_knowledge_version(version_id)
+    if not knowledge or not version or version.knowledge_id != knowledge_id:
+        raise HTTPException(status_code=404, detail="Knowledge version not found")
+    if current_user["role"] != "admin" and knowledge.created_by != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Not authorized to restore this knowledge")
+    restored = storage.update_knowledge(
+        knowledge_id, changed_by=current_user["id"], title=version.title,
+        content=version.content, category=version.category, crop=version.crop,
+        pest_disease=version.pest_disease, source=version.source,
+        source_url=version.source_url, author=version.author, status=version.status,
+    )
+    return _to_response(restored)
+
+
+@router.delete("/{knowledge_id}", dependencies=[Depends(require_role(["expert", "admin"]))])
+def delete_knowledge(
+    knowledge_id: str,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    storage = StorageService(db)
+    knowledge = storage.get_knowledge(knowledge_id)
+    if not knowledge:
+        raise HTTPException(status_code=404, detail="Knowledge not found")
+
+    if current_user["role"] != "admin" and knowledge.created_by != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this knowledge")
+
+    storage.delete_knowledge(knowledge_id)
+    return {"success": True, "message": "Knowledge deleted"}
+
+
+@router.post("/import", dependencies=[Depends(require_role(["expert", "admin"]))])
+def bulk_import(
+    request: BulkImportRequest,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    """从目录批量导入知识"""
+    importer = KnowledgeImporter(db)
+    result = importer.import_from_directory(
+        directory=request.directory,
+        category=request.category,
+        crop=request.crop,
+        pest_disease=request.pest_disease,
+        source=request.source,
+        created_by=current_user["id"]
+    )
+    return {"success": True, "result": result}
+
+
+@router.post("/import/json", dependencies=[Depends(require_role(["expert", "admin"]))])
+async def import_json(
+    file: UploadFile = File(...),
+    current_user: Annotated[dict, Depends(get_current_active_user)] = None,
+    db: Annotated[Session, Depends(get_db)] = None
+):
+    """导入 JSON/JSONL 格式的结构化知识"""
+    import json
+
+    storage = StorageService(db)
+    importer = KnowledgeImporter(db)
+
+    content = await file.read()
+    try:
+        if file.filename.endswith('.jsonl'):
+            data = [json.loads(line) for line in content.decode('utf-8').split('\n') if line.strip()]
+        else:
+            data = json.loads(content)
+            if not isinstance(data, list):
+                data = [data]
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
+
+    result = importer.import_structured_data(data, created_by=current_user["id"])
+    return {"success": True, "result": result}
+
+
+@router.post("/rebuild-index", dependencies=[Depends(require_role(["admin"]))])
+def rebuild_vector_index(
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]
+):
+    """重建向量索引。
+
+    索引 wiki/（整理层）与 raw/（原始资料层）两层语料，逐文件分块后写入
+    向量库。目录全空时保持现有索引不变并返回提示，避免误清空正在服务
+    问答的向量库。
+    """
+    from app.services.rag import build_index
+    from app.services.rag.indexer import (
+        DEFAULT_KNOWLEDGE_DIRS, DEFAULT_PERSIST_DIR, EMBED_MODEL,
+    )
+    from app.services.rag.vector_store import LocalVectorStore
+    from pathlib import Path
+
+    import os
+    base_docs = 0
+    for kdir in DEFAULT_KNOWLEDGE_DIRS:
+        if os.path.isdir(kdir):
+            for ext in ("*.md", "*.txt", "*.json", "*.jsonl"):
+                for _ in Path(kdir).rglob(ext):
+                    base_docs += 1
+
+    if base_docs == 0:
+        store = LocalVectorStore(DEFAULT_PERSIST_DIR, EMBED_MODEL)
+        return {
+            "success": True,
+            "indexed_count": store.count(),
+            "forced": False,
+            "warning": "知识目录为空:已保持现有向量索引不变(约 "
+                       f"{store.count()} 块),未执行清空重建。",
+        }
+
+    count = build_index(force_rebuild=True)
+    from app.services.rag.retriever import _retriever_cache
+    _retriever_cache.clear()
+    return {"success": True, "indexed_count": count, "forced": True}
+
+
+def _to_response(knowledge) -> KnowledgeResponse:
+    return KnowledgeResponse(
+        id=knowledge.id,
+        title=knowledge.title,
+        content=knowledge.content,
+        category=knowledge.category,
+        crop=knowledge.crop,
+        pest_disease=knowledge.pest_disease,
+        source=knowledge.source,
+        source_url=knowledge.source_url,
+        author=knowledge.author,
+        status=knowledge.status,
+        version=knowledge.version,
+        view_count=knowledge.view_count,
+        created_by=knowledge.created_by,
+        created_at=to_iso(knowledge.created_at),
+        updated_at=to_iso(knowledge.updated_at)
+    )

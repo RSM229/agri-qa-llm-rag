@@ -84,27 +84,14 @@
           <div v-if="activeMenu === 'chat'" class="settings-section">
             <h3>对话设置</h3>
             <el-form :model="chatSettings" label-width="140px" ref="chatFormRef">
-              <el-form-item label="默认 AI 服务商">
-                <el-select v-model="chatSettings.textProvider" style="width: 100%" @change="onProviderChange">
-                  <el-option label="DeepSeek（推荐）" value="deepseek" />
-                  <el-option label="阿里通义" value="tongyi" />
-                  <el-option label="智谱GLM" value="zhipu" />
-                  <el-option label="OpenAI（备用）" value="openai" />
-                </el-select>
-              </el-form-item>
-              <el-form-item label="默认模型">
-                <el-select v-model="chatSettings.model" style="width: 100%">
-                  <el-option v-for="m in modelOptions[chatSettings.textProvider]" :key="m" :label="m" :value="m" />
-                </el-select>
-              </el-form-item>
+              <el-alert type="info" :closable="false" show-icon
+                title="文本生成本地离线推理（Ollama · qwen2.5:latest）"
+                description="系统默认全本地运行，不调用任何云端大模型 API。如需接入云端服务商，可在后端开启 LOCAL_ONLY=false 后扩展。" />
               <el-form-item label="Temperature (创造性)">
                 <el-slider v-model="chatSettings.temperature" :min="0" :max="2" :step="0.1" show-input :marks="{0: '0', 0.5: '0.5', 1: '1', 1.5: '1.5', 2: '2'}" />
               </el-form-item>
               <el-form-item label="最大输出长度">
                 <el-input-number v-model="chatSettings.maxTokens" :min="256" :max="8192" :step="256" controls-position="right" />
-              </el-form-item>
-              <el-form-item label="自动降级切换">
-                <el-switch v-model="chatSettings.autoFallback" active-text="开启" inactive-text="关闭" />
               </el-form-item>
               <el-form-item label="启用 RAG 知识检索">
                 <el-switch v-model="chatSettings.useRag" active-text="开启" inactive-text="关闭" />
@@ -282,11 +269,11 @@ const profileForm = reactive({
 })
 
 const chatSettings = reactive({
-  textProvider: 'deepseek',
-  model: 'deepseek-chat',
+  textProvider: 'local',
+  model: 'qwen2.5:latest',
   temperature: 0.7,
-  maxTokens: 2048,
-  autoFallback: true,
+  maxTokens: 700,
+  autoFallback: false,
   useRag: true,
 })
 
@@ -312,13 +299,6 @@ const commonCrops = [
   '花生', '大豆', '棉花', '油菜', '甘蔗', '马铃薯', '红薯',
 ]
 
-const modelOptions: Record<string, string[]> = {
-  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-  tongyi: ['qwen-turbo', 'qwen-max', 'qwen-vl-max'],
-  zhipu: ['glm-4-flash', 'glm-4-air', 'glm-4v-flash'],
-  openai: ['gpt-4o', 'gpt-4', 'gpt-3.5-turbo'],
-}
-
 const profileFormRef = ref<any>(null)
 const chatFormRef = ref<any>(null)
 const pwdFormRef = ref<any>(null)
@@ -329,13 +309,6 @@ let phoneTimer: ReturnType<typeof setInterval> | undefined
 
 const handleMenuSelect = (key: string) => {
   activeMenu.value = key
-}
-
-const onProviderChange = () => {
-  const models = modelOptions[chatSettings.textProvider]
-  if (models && models.length > 0) {
-    chatSettings.model = models[0]
-  }
 }
 
 onMounted(async () => {
@@ -349,11 +322,11 @@ onMounted(async () => {
     phoneForm.phone = authStore.user.phone || ''
   }
 
-  // 加载对话设置
-  chatSettings.textProvider = authStore.settings.text_provider || 'deepseek'
-  chatSettings.model = authStore.settings.model || 'deepseek-chat'
+  // 加载对话设置：纯本地模式下服务商/模型固定为本地 Ollama，不读取历史云端取值
+  chatSettings.textProvider = 'local'
+  chatSettings.model = 'qwen2.5:latest'
   chatSettings.temperature = authStore.settings.temperature ?? 0.7
-  chatSettings.maxTokens = authStore.settings.max_tokens ?? 2048
+  chatSettings.maxTokens = authStore.settings.max_tokens ?? 700
   chatSettings.autoFallback = authStore.settings.auto_fallback ?? true
   chatSettings.useRag = authStore.settings.use_rag ?? true
   const savedNotifications = localStorage.getItem('notification_settings')

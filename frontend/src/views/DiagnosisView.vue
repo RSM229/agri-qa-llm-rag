@@ -84,6 +84,7 @@
               </el-button>
             </el-form-item>
           </el-form>
+          <p v-if="diagnosing" role="status">正在分析，请稍候。完成后结果会自动显示。</p>
 
           <!-- 问诊问题 -->
           <div v-if="chatStore.currentDiagnosis?.status === 'need_more_info' && chatStore.currentDiagnosis.questions?.length" class="questions-section">
@@ -93,8 +94,8 @@
                 <el-input v-model="answers[`q${idx}`]" type="textarea" :rows="2" placeholder="请输入您的回答" />
               </el-form-item>
               <el-form-item>
-                <el-button type="primary" @click="submitAnswers">提交回答</el-button>
-                <el-button plain @click="skipQuestions">跳过，直接生成结果</el-button>
+                <el-button type="primary" :loading="diagnosing" @click="submitAnswers">提交回答</el-button>
+                <el-button plain :disabled="diagnosing" @click="skipQuestions">跳过，直接生成结果</el-button>
               </el-form-item>
             </el-form>
           </div>
@@ -258,17 +259,17 @@ const getImagesBase64 = (): string[] => {
 }
 
 const handleStartDiagnosis = async () => {
+  if (diagnosing.value) return
   if (!form.crop || (!form.symptoms.trim() && !getImagesBase64().length)) {
     ElMessage.warning('请选择作物，并填写症状或上传图片')
     return
   }
 
-  if (!chatStore.currentSessionId) {
-    await chatStore.createSession('病虫害诊断', 'diagnosis')
-  }
-
   diagnosing.value = true
   try {
+    if (!chatStore.currentSessionId) {
+      await chatStore.createSession('病虫害诊断', 'diagnosis')
+    }
     const response = await chatStore.startDiagnosis({
       session_id: chatStore.currentSessionId!,
       crop: form.crop,
@@ -293,6 +294,7 @@ const handleStartDiagnosis = async () => {
 }
 
 const submitAnswers = async () => {
+  if (diagnosing.value) return
   if (!chatStore.currentDiagnosis?.id) return
 
   const userResponse = Object.values(answers).join('；')
@@ -301,6 +303,7 @@ const submitAnswers = async () => {
     return
   }
 
+  diagnosing.value = true
   try {
     await chatStore.continueDiagnosis(chatStore.currentDiagnosis.id, userResponse)
     // 重置答案
@@ -309,11 +312,15 @@ const submitAnswers = async () => {
   } catch (error) {
     console.error('提交失败:', error)
     ElMessage.error('提交失败，请重试')
+  } finally {
+    diagnosing.value = false
   }
 }
 
 const skipQuestions = async () => {
+  if (diagnosing.value) return
   if (!chatStore.currentDiagnosis?.id) return
+  diagnosing.value = true
   try {
     await chatStore.continueDiagnosis(chatStore.currentDiagnosis.id, '', true)
     Object.keys(answers).forEach(k => answers[k] = '')
@@ -321,6 +328,8 @@ const skipQuestions = async () => {
   } catch (error) {
     console.error('跳过补充问诊失败:', error)
     ElMessage.error('生成诊断结果失败，请重试')
+  } finally {
+    diagnosing.value = false
   }
 }
 

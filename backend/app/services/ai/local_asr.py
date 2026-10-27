@@ -1,0 +1,284 @@
+"""本地方言语音识别 (粤语/客家话) 封装。
+
+优先使用 FunASR (ModelScope) 加载 WSYue-ASR 目录下的本地模型。
+模型根目录可由 settings.LOCAL_ASR_ROOT 指定（容器内挂载点），
+默认取项目根下的 WSYue-ASR。
+运行环境未安装 funasr/modelscope 时返回空字符串或 False，由上层给出提示——
+纯本地模式（LOCAL_ONLY）下不会再回退到云端 ASR。
+"""
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import List, Optional
+
+from app.config import settings
+
+_logger = logging.getLogger(__name__)
+
+_PROJECT_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+)
+
+
+def _asr_root() -> str:
+    """ASR 模型根目录：显式配置优先，否则用项目根下的 WSYue-ASR。"""
+    configured = (getattr(settings, "LOCAL_ASR_ROOT", "") or "").strip()
+    if configured:
+        return configured
+    return os.path.join(_PROJECT_ROOT, "WSYue-ASR")
+
+
+_ASR_ROOT = _asr_root()
+
+# 方言 -> 本地模型目录 (可按需调整)
+_MODEL_DIRS = {
+    "yue": [
+        os.path.join(_ASR_ROOT, "sensevoice_small_yue"),
+        os.path.join(_ASR_ROOT, "u2pp_conformer_yue"),
+    ],
+}
+
+
+def _hakka_root() -> str:
+    return settings.LOCAL_HAKKA_MODEL_ROOT or os.path.join(
+        _PROJECT_ROOT, "datasets", "speech", "models", "hakka_ttasr"
+    )
+
+_engine_lock = threading.Lock()
+_engines = {}
+
+
+class _HakkaCPUModel:
+    """仅从本地转换权重加载，避免自动下载或换成其它语言模型。"""
+    def __init__(self, model_dir: str):
+        from faster_whisper import WhisperModel
+        self.model = WhisperModel(
+            model_dir, device="cpu", compute_type="int8", local_files_only=True,
+            cpu_threads=settings.LOCAL_ASR_CPU_THREADS, num_workers=1,
+        )
+        self.lock = threading.Lock()
+
+    def __call__(self, path: str, generate_kwargs=None):
+        kwargs = generate_kwargs or {}
+        with self.lock:
+            segments, _ = self.model.transcribe(
+                path, language="zh", beam_size=settings.LOCAL_HAKKA_BEAM_SIZE,
+                temperature=0.0, condition_on_previous_text=False, vad_filter=True,
+                max_new_tokens=kwargs.get("max_new_tokens", 128),
+            )
+            return {"text": "".join(segment.text for segment in segments).strip()}
+
+
+def _make_ascii_link(src_dir: str) -> str:
+    """将含中文的模型目录通过 Junction 链接到 ASCII 路径,返回可加载路径。
+
+    Windows 下 sentencepiece 无法读取含中文/非 ASCII 字符的绝对路径,
+    因此把 WSYue-ASR 下的模型目录软链到系统临时目录(纯 ASCII 路径)。
+    若磁盘不支持 junction 则回退返回原路径。
+    """
+    if os.name != "nt" or not src_dir or not os.path.isdir(src_dir):
+        return src_dir
+
+    try:
+        link_root = os.path.join(tempfile.gettempdir(), "agri_asr_links")
+        os.makedirs(link_root, exist_ok=True)
+        key = os.path.basename(src_dir.rstrip("/\\"))
+        link = os.path.join(link_root, key)
+        # 清理失效的旧链接然后重建
+        if os.path.isdir(link):
+            try:
+                if os.path.realpath(link) == os.path.realpath(src_dir):
+                    return link
+                os.rmdir(link)
+            except OSError:
+                parent = os.path.realpath(src_dir)
+                if os.path.realpath(link) == parent:
+                    return link
+                shutil.rmtree(link, ignore_errors=True)
+
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", link, src_dir],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+            timeout=30,
+        )
+        if proc.returncode == 0 or os.path.isdir(link):
+            return link
+    except Exception:
+        pass
+    return src_dir
+
+
+def _load_engine(dialect: str):
+    if dialect in ("", "mandarin"):
+        dialect = "yue"  # 同一 SenseVoice 引擎，推理时明确指定普通话。
+    if dialect in _engines:
+        return _engines[dialect]
+
+    with _engine_lock:
+        if dialect in _engines:
+            return _engines[dialect]
+
+        if dialect == "hakka":
+            try:
+                ct2_root = settings.LOCAL_HAKKA_CT2_ROOT
+                if os.path.isfile(os.path.join(ct2_root, "model.bin")):
+                    try:
+                        _engines[dialect] = _HakkaCPUModel(ct2_root)
+                        return _engines[dialect]
+                    except ImportError:
+                        _logger.warning("未安装 faster-whisper，使用原本地客家话模型")
+                model_dir = _hakka_root()
+                if not os.path.isfile(os.path.join(model_dir, "config.json")):
+                    return None
+                from transformers import pipeline
+                _engines[dialect] = pipeline(
+                    "automatic-speech-recognition", model=_make_ascii_link(model_dir),
+                    device=-1, model_kwargs={"attn_implementation": "eager", "local_files_only": True},
+                )
+                return _engines[dialect]
+            except Exception as exc:
+                _logger.warning("客家话专用模型加载失败: %s", exc)
+                return None
+
+        try:
+            from funasr import AutoModel
+        except ImportError:
+            _engines[dialect] = None
+            return None
+
+        model_dir = None
+        for candidate in _MODEL_DIRS.get(dialect, []):
+            if os.path.isdir(candidate):
+                model_dir = candidate
+                break
+        if model_dir is None:
+            _engines[dialect] = None
+            return None
+
+        load_path = _make_ascii_link(model_dir)
+        try:
+            _engines[dialect] = AutoModel(model=load_path, disable_update=True)
+        except Exception:
+            _engines[dialect] = None
+        return _engines[dialect]
+
+
+def _guess_suffix(audio_bytes: bytes) -> str:
+    """按魔数推断音频容器格式。
+
+    小程序录音默认输出 mp3（不是 wav）。FunASR 会依据文件后缀选择解码器，
+    把 mp3 数据写进 .wav 文件会导致解码失败并静默返回空串，故必须按真实格式命名。
+    """
+    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF":
+        return ".wav"
+    if audio_bytes[:3] == b"ID3" or (len(audio_bytes) > 1 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    if audio_bytes[:4] == b"fLaC":
+        return ".flac"
+    if audio_bytes[:4] == b"OggS":
+        return ".ogg"
+    if audio_bytes[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
+        return ".m4a"
+    return ".wav"
+
+
+def _clean_text(text: str) -> str:
+    """清理 SenseVoice 输出中的控制标记。
+
+    模型输出形如 `<|yue|><|NEUTRAL|><|Speech|><|woitn|>实际文本`，
+    这些标记是给后处理用的控制符，必须去掉才能直接展示给用户。
+    """
+    if not text:
+        return ""
+    import re
+
+    cleaned = re.sub(r"<\|[^|]*\|>", "", text)
+    cleaned = cleaned.replace("<|", "").replace("|>", "")
+    return cleaned.strip()
+
+
+class LocalASRProvider:
+    """本地方言语音识别提供者。"""
+
+    def recognize(self, audio_bytes: bytes, dialect: str = "yue") -> str:
+        if not audio_bytes:
+            return ""
+
+        suffix = _guess_suffix(audio_bytes)
+        if suffix == ".wav" and audio_bytes[:4] != b"RIFF":
+            _logger.warning("音频格式无效，未加载识别模型")
+            return ""
+
+        engine = _load_engine(dialect)
+        if engine is None:
+            return ""
+
+        import tempfile
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = tmp.name
+
+            if dialect == "hakka":
+                result = engine(tmp_path, generate_kwargs={
+                    "language": "zh", "task": "transcribe", "max_new_tokens": 128,
+                })
+            else:
+                result = engine.generate(input=tmp_path, batch_size_s=300,
+                                         language="yue" if dialect == "yue" else "zh", use_itn=True)
+            if not result:
+                return ""
+            first = result[0] if isinstance(result, list) else result
+            return _clean_text(first.get("text") or "")
+        except Exception as exc:  # 静默失败会让前端只看到"未识别"，排查困难
+            _logger.warning("本地 ASR 识别失败(%s): %s", suffix, exc)
+            return ""
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def is_available(self, dialect: str = "yue") -> bool:
+        return _load_engine(dialect) is not None
+
+
+def asr_status() -> dict:
+    """暴露本地 ASR 的真实可用性（供 /api/health 与自检脚本使用）。"""
+    try:
+        import funasr  # noqa: F401
+
+        funasr_ok = True
+    except Exception:
+        funasr_ok = False
+
+    try:
+        import torchaudio  # noqa: F401
+
+        torchaudio_ok = True
+    except Exception:
+        torchaudio_ok = False
+
+    root = _asr_root()
+    model_dirs = {name: any(os.path.isdir(path) for path in paths) for name, paths in _MODEL_DIRS.items()}
+    model_dirs["hakka"] = os.path.isfile(os.path.join(_hakka_root(), "config.json"))
+    return {
+        "funasr": funasr_ok,
+        "torchaudio": torchaudio_ok,
+        "model_root": root,
+        "model_root_exists": os.path.isdir(root),
+        "models": model_dirs,
+        "hakka_model_root": _hakka_root(),
+        "hakka_engine": "faster-whisper-int8" if os.path.isfile(os.path.join(settings.LOCAL_HAKKA_CT2_ROOT, "model.bin")) else "transformers",
+        "hakka_ct2_root": settings.LOCAL_HAKKA_CT2_ROOT,
+        "cpu_threads": settings.LOCAL_ASR_CPU_THREADS,
+    }

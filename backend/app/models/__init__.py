@@ -1,0 +1,31 @@
+from app.models.db_models import (
+    User,
+    ChatSession,
+    Message,
+    Knowledge,
+    KnowledgeChunk,
+    Diagnosis,
+    Feedback,
+    UserSettings,
+    FileMeta,
+    SystemLog,
+    Favorite,
+    KnowledgeSource,
+    CaseRecord,
+)
+
+__all__ = [
+    "User",
+    "ChatSession",
+    "Message",
+    "Knowledge",
+    "KnowledgeChunk",
+    "Diagnosis",
+    "Feedback",
+    "UserSettings",
+    "FileMeta",
+    "SystemLog",
+    "Favorite",
+    "KnowledgeSource",
+    "CaseRecord",
+]

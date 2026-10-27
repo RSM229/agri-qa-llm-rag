@@ -1,175 +1,308 @@
+import os
 import json
 import base64
-import requests
+import httpx
+from typing import List, Dict, Any, Optional, AsyncGenerator
+from app.services.ai.provider import BaseProvider
 from app.config import settings
 
 
-class TongyiProvider:
-    def __init__(self):
-        self.api_key = settings.DASHSCOPE_API_KEY
+class TongyiProvider(BaseProvider):
+    def __init__(
+        self,
+        api_key: str = None,
+        chat_model: str = None,
+        vision_model: str = None,
+        asr_model: str = None,
+        tts_model: str = None
+    ):
+        self.api_key = api_key or settings.DASHSCOPE_API_KEY
+        self.chat_model = chat_model or settings.TONGYI_CHAT_MODEL
+        self.vision_model = vision_model or settings.TONGYI_VISION_MODEL
+        self.asr_model = asr_model or settings.TONGYI_ASR_MODEL
+        self.tts_model = tts_model or settings.TONGYI_TTS_MODEL
+
+        if not self.api_key:
+            raise ValueError("DASHSCOPE_API_KEY not configured")
+
         self.base_url = "https://dashscope.aliyuncs.com/api/v1"
-        self.vision_model = settings.TONGYI_VISION_MODEL
-        self.asr_model = settings.TONGYI_ASR_MODEL
-        self.tts_model = settings.TONGYI_TTS_MODEL
+        self.client = httpx.AsyncClient(timeout=120.0)
 
-    def _make_request(self, endpoint, data, timeout=60, headers=None):
-        if headers is None:
-            headers = {}
-        headers["Authorization"] = f"Bearer {self.api_key}"
-        url = f"{self.base_url}{endpoint}"
-        response = requests.post(url, headers=headers, json=data, timeout=timeout)
-        response.raise_for_status()
-        return response.json()
+    def _prepare_messages(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        prepared = []
+        if system_prompt:
+            prepared.append({"role": "system", "content": system_prompt})
+        prepared.extend(messages)
+        return prepared
 
-    def vision(self, image_base64: str, prompt: str = "描述这张图片") -> str:
-        if not self.api_key:
-            return ""
-
-        data = {
-            "model": self.vision_model,
-            "input": {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
-                            {"type": "text", "text": prompt},
-                        ],
-                    }
-                ]
-            },
-            "parameters": {"result_format": "message"},
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+        **kwargs
+    ) -> str:
+        payload = {
+            "model": model or self.chat_model,
+            "input": {"messages": self._prepare_messages(messages, system_prompt)},
+            "parameters": {"temperature": temperature},
         }
-
-        try:
-            result = self._make_request(
-                "/services/aigc/multimodal-generation/generation", data
-            )
-            if result.get("output") and result["output"].get("choices"):
-                return result["output"]["choices"][0]["message"]["content"]
-            return ""
-        except Exception as e:
-            print(f"Tongyi vision error: {e}")
-            return ""
-
-    def speech_to_text(self, audio_bytes: bytes, format: str = "wav") -> str:
-        if not self.api_key:
-            return ""
+        if max_tokens:
+            payload["parameters"]["max_tokens"] = max_tokens
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-SSE": "disable",
         }
 
-        # Convert to base64 for API
-        audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
+        response = await self.client.post(f"{self.base_url}/services/aigc/text-generation/generation", json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
 
-        data = {
+        if data.get("output", {}).get("choices"):
+            return data["output"]["choices"][0]["message"]["content"]
+        raise Exception(f"Tongyi API error: {data}")
+
+    async def stream_chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        model: Optional[str] = None,
+        **kwargs
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        payload = {
+            "model": model or self.chat_model,
+            "input": {"messages": self._prepare_messages(messages, system_prompt)},
+            "parameters": {"temperature": temperature, "incremental_output": True},
+        }
+        if max_tokens:
+            payload["parameters"]["max_tokens"] = max_tokens
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-SSE": "enable",
+        }
+
+        async with self.client.stream(
+            "POST",
+            f"{self.base_url}/services/aigc/text-generation/generation",
+            json=payload,
+            headers=headers
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if line.startswith("data: "):
+                    data_str = line[6:]
+                    try:
+                        data = json.loads(data_str)
+                        if data.get("output", {}).get("choices"):
+                            choice = data["output"]["choices"][0]
+                            content = choice.get("message", {}).get("content", "")
+                            if content:
+                                yield {"type": "message", "content": content, "reasoning_content": ""}
+                        if data.get("output", {}).get("finish_reason"):
+                            yield {"type": "done"}
+                            break
+                    except json.JSONDecodeError:
+                        continue
+
+    async def vision(self, image_base64: str, prompt: str) -> str:
+        """Vision analysis using Qwen-VL"""
+        messages = [{
+            "role": "user",
+            "content": [
+                {"text": prompt},
+                {"image": f"data:image/jpeg;base64,{image_base64}"}
+            ]
+        }]
+
+        payload = {
+            "model": self.vision_model,
+            "input": {"messages": messages},
+            "parameters": {"temperature": 0.3},
+        }
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        response = await self.client.post(
+            f"{self.base_url}/services/aigc/multimodal-generation/generation",
+            json=payload,
+            headers=headers
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if data.get("output", {}).get("choices"):
+            return data["output"]["choices"][0]["message"]["content"][0]["text"]
+        raise Exception(f"Tongyi Vision error: {data}")
+
+    async def speech_to_text(self, audio_bytes: bytes) -> str:
+        """Speech recognition using Paraformer"""
+        # Convert audio to base64
+        audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
+
+        payload = {
             "model": self.asr_model,
-            "input": {
-                "audio": audio_b64,
-                "format": format,
-            },
+            "input": {"file": audio_base64},
+            "parameters": {},
         }
 
-        try:
-            result = self._make_request(
-                "/services/aigc/asr/paraformer", data, timeout=60
-            )
-            if result.get("output"):
-                output = result["output"]
-                if isinstance(output, dict) and output.get("text"):
-                    return output["text"]
-                elif isinstance(output, list) and len(output) > 0:
-                    return output[0].get("text", "")
-            return ""
-        except Exception as e:
-            print(f"Tongyi ASR error: {e}")
-            return ""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
 
-    def text_to_speech(self, text: str) -> bytes:
-        if not self.api_key:
-            return b""
+        response = await self.client.post(
+            f"{self.base_url}/services/aigc/asr/speech-recognition",
+            json=payload,
+            headers=headers
+        )
+        response.raise_for_status()
+        data = response.json()
 
-        data = {
+        if data.get("output", {}).get("sentence"):
+            return data["output"]["sentence"]["text"]
+        return ""
+
+    async def text_to_speech(self, text: str) -> bytes:
+        """Text to speech using Sambert"""
+        payload = {
             "model": self.tts_model,
             "input": {"text": text},
-            "parameters": {
-                "format": "wav",
-                "sample_rate": 16000,
-            },
+            "parameters": {"voice": "zhichu", "format": "wav", "sample_rate": 16000},
         }
 
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        response = await self.client.post(
+            f"{self.base_url}/services/aigc/tts/speech-synthesis",
+            json=payload,
+            headers=headers
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if data.get("output", {}).get("audio", {}).get("url"):
+            audio_url = data["output"]["audio"]["url"]
+            audio_response = await self.client.get(audio_url)
+            return audio_response.content
+        return b""
+
+    async def close(self):
+        await self.client.aclose()
+
+
+# Sync wrapper
+class TongyiSyncProvider:
+    def __init__(
+        self,
+        api_key: str = None,
+        chat_model: str = None,
+        vision_model: str = None,
+        asr_model: str = None,
+        tts_model: str = None,
+    ):
+        self.api_key = api_key or settings.DASHSCOPE_API_KEY
+        self.chat_model = chat_model or settings.TONGYI_CHAT_MODEL
+        self.vision_model = vision_model or settings.TONGYI_VISION_MODEL
+        self.asr_model = asr_model or settings.TONGYI_ASR_MODEL
+        self.tts_model = tts_model or settings.TONGYI_TTS_MODEL
+        self.base_url = "https://dashscope.aliyuncs.com/api/v1"
+        self.client = httpx.Client(timeout=60.0)
+
+    def _prepare_messages(self, messages, system_prompt=None):
+        prepared = []
+        if system_prompt:
+            prepared.append({"role": "system", "content": system_prompt})
+        prepared.extend(messages)
+        return prepared
+
+    def chat(self, messages, system_prompt=None, temperature=0.7, max_tokens=None, model=None):
+        payload = {
+            "model": model or self.chat_model,
+            "input": {"messages": self._prepare_messages(messages, system_prompt)},
+            "parameters": {"temperature": temperature},
+        }
+        if max_tokens:
+            payload["parameters"]["max_tokens"] = max_tokens
+
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        response = self.client.post(f"{self.base_url}/services/aigc/text-generation/generation", json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("output", {}).get("choices"):
+            return data["output"]["choices"][0]["message"]["content"]
+        raise Exception(f"Tongyi API error: {data}")
+
+    def vision(self, image_base64: str, prompt: str) -> str:
+        messages = [{
+            "role": "user",
+            "content": [
+                {"text": prompt},
+                {"image": f"data:image/jpeg;base64,{image_base64}"}
+            ]
+        }]
+        payload = {"model": self.vision_model, "input": {"messages": messages}, "parameters": {"temperature": 0.3}}
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        response = self.client.post(f"{self.base_url}/services/aigc/multimodal-generation/generation", json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("output", {}).get("choices"):
+            return data["output"]["choices"][0]["message"]["content"][0]["text"]
+        raise Exception(f"Tongyi Vision error: {data}")
+
+    def speech_to_text(self, audio_bytes: bytes) -> str:
+        """Speech recognition using Paraformer."""
+        payload = {
+            "model": self.asr_model,
+            "input": {"file": base64.b64encode(audio_bytes).decode("utf-8")},
+            "parameters": {},
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        response = self.client.post(
+            f"{self.base_url}/services/aigc/asr/speech-recognition",
+            json=payload,
+            headers=headers,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return data.get("output", {}).get("sentence", {}).get("text", "")
+
+    def text_to_speech(self, text: str) -> bytes:
+        """Text to speech using Sambert."""
+        payload = {
+            "model": self.tts_model,
+            "input": {"text": text},
+            "parameters": {"format": "wav", "sample_rate": 16000},
+        }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
             "Accept": "audio/wav",
         }
+        response = self.client.post(
+            f"{self.base_url}/services/aigc/text2audio/text2audio",
+            json=payload,
+            headers=headers,
+        )
+        response.raise_for_status()
+        return response.content
 
-        url = f"{self.base_url}/services/aigc/text2audio/text2audio"
-        try:
-            response = requests.post(url, headers=headers, json=data, timeout=60)
-            response.raise_for_status()
-            return response.content
-        except Exception as e:
-            print(f"Tongyi TTS error: {e}")
-            return b""
-
-    def chat(self, messages: list) -> str:
-        if not self.api_key:
-            return ""
-
-        data = {
-            "model": "qwen-turbo",
-            "input": {"messages": messages},
-            "parameters": {"result_format": "message"},
-        }
-
-        try:
-            result = self._make_request("/services/aigc/text-generation/generation", data)
-            if result.get("output"):
-                return result["output"]["choices"][0]["message"]["content"]
-            return ""
-        except Exception as e:
-            print(f"Tongyi chat error: {e}")
-            return ""
-
-    def stream_chat(self, messages: list, model: str = None):
-        if not self.api_key:
-            yield json.dumps({"content": "", "reasoning_content": ""})
-            yield "[DONE]"
-            return
-
-        data = {
-            "model": model or "qwen-turbo",
-            "input": {"messages": messages},
-            "parameters": {"result_format": "message", "stream": True},
-        }
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        url = f"{self.base_url}/services/aigc/text-generation/generation"
-
-        try:
-            with requests.post(url, headers=headers, json=data, stream=True, timeout=120) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if line:
-                        line_str = line.decode("utf-8")
-                        if line_str.startswith("data: "):
-                            line_str = line_str[6:]
-                        if line_str == "[DONE]":
-                            yield "[DONE]"
-                            break
-                        try:
-                            chunk = json.loads(line_str)
-                            if chunk.get("output"):
-                                content = chunk["output"]["choices"][0]["message"]["content"]
-                                yield json.dumps({"content": content, "reasoning_content": ""})
-                        except json.JSONDecodeError:
-                            continue
-        except Exception as e:
-            yield json.dumps({"content": f"对话错误: {str(e)}", "reasoning_content": ""})
-            yield "[DONE]"
+    def close(self):
+        self.client.close()

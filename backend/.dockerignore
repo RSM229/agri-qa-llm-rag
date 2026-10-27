@@ -1,0 +1,13 @@
+venv
+__pycache__
+*.pyc
+.env
+ai_assistant.db
+srv_*.log
+tmp_*.log
+uploads
+data/asr
+.asr-wheels
+*.pt
+*.pth
+.DS_Store

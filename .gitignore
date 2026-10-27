@@ -44,6 +44,11 @@ frontend/.env.example
 !.env.example
 !frontend/.env.example
 
+# Database files: 本地 SQLite / MySQL 转储绝不可提交（曾误跟踪 ai_assistant.db）
+*.db
+*.sqlite
+*.sqlite3
+
 # IDE
 .vscode/
 .idea/

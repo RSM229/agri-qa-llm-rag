@@ -1,6 +1,9 @@
 import request from './request'
 import type { Session, Message, Knowledge, Diagnosis, User, ChatSettings, Favorite, Feedback, CaseRecord } from '@/types'
 
+// 本地 CPU 推理可能持续数分钟，普通数据请求仍使用默认超时。
+const INFERENCE_TIMEOUT = 600000
+
 // Auth API
 export const authApi = {
   login: (username: string, password: string) =>
@@ -75,7 +78,7 @@ export const sessionApi = {
 // Chat API
 export const chatApi = {
   sendMessage: (data: { session_id: string; content: string }) =>
-    request.post<{ success: boolean; content: string; sources: string[] }>('/chat', data),
+    request.post<{ success: boolean; content: string; sources: string[] }>('/chat', data, { timeout: INFERENCE_TIMEOUT }),
 
   streamMessage: (data: {
     session_id: string
@@ -88,6 +91,7 @@ export const chatApi = {
   }) =>
     request.post('/chat/stream', data, {
       responseType: 'stream',
+      timeout: INFERENCE_TIMEOUT,
       headers: { Accept: 'text/event-stream' },
     }),
 
@@ -143,7 +147,7 @@ export const chatApi = {
   },
 
   visionAnalysis: (data: { session_id: string; image_base64: string; prompt?: string; vision_provider?: string }) =>
-    request.post<{ success: boolean; content: string; image_analysis: any }>('/chat/vision', data),
+    request.post<{ success: boolean; content: string; image_analysis: any }>('/chat/vision', data, { timeout: INFERENCE_TIMEOUT }),
 
   visionUpload: (session_id: string, file: File, prompt?: string, vision_provider?: string) => {
     const formData = new FormData()
@@ -152,6 +156,7 @@ export const chatApi = {
     if (prompt) formData.append('prompt', prompt)
     if (vision_provider) formData.append('vision_provider', vision_provider)
     return request.post<{ success: boolean; content: string; image_analysis: any }>('/chat/vision/upload', formData, {
+      timeout: INFERENCE_TIMEOUT,
       headers: { 'Content-Type': 'multipart/form-data' },
     })
   },
@@ -163,6 +168,7 @@ export const chatApi = {
     if (voice_provider) formData.append('voice_provider', voice_provider)
     if (dialect) formData.append('dialect', dialect)
     return request.post<{ success: boolean; text: string }>('/chat/audio/transcribe', formData, {
+      timeout: INFERENCE_TIMEOUT,
       headers: { 'Content-Type': 'multipart/form-data' },
     })
   },
@@ -188,10 +194,10 @@ export const chatApi = {
       candidates: any[]
       questions: string[]
       message: string
-    }>('/chat/diagnosis', data),
+    }>('/chat/diagnosis', data, { timeout: INFERENCE_TIMEOUT }),
 
   continueDiagnosis: (diagnosis_id: string, user_response: string, skip = false) =>
-    request.post(`/chat/diagnosis/${diagnosis_id}/continue`, { user_response, skip }),
+    request.post(`/chat/diagnosis/${diagnosis_id}/continue`, { user_response, skip }, { timeout: INFERENCE_TIMEOUT }),
 
   getDiagnosis: (diagnosis_id: string) =>
     request.get<Diagnosis>(`/chat/diagnosis/${diagnosis_id}`),

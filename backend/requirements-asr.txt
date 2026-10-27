@@ -1,0 +1,3 @@
+# CPU 客家话 INT8 推理；仅安装运行库，不下载模型。
+faster-whisper==1.2.1
+ctranslate2==4.8.2

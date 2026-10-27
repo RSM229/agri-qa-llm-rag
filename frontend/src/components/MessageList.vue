@@ -19,7 +19,13 @@
               class="message-image"
             />
           </div>
-          <div class="text" v-html="formatContent(message.content)"></div>
+          <!-- 占位期间：气泡内显示三点，避免与下方输入指示器重复出现两个 AI 头像 -->
+          <div v-if="isPending(message)" class="typing-indicator">
+            <span class="dot"></span>
+            <span class="dot"></span>
+            <span class="dot"></span>
+          </div>
+          <div v-else class="text" :class="{ streaming: isStreamingTail(message) }" v-html="formatContent(message.content)"></div>
 
           <!-- 推理过程 -->
           <div v-if="message.reasoning_content" class="reasoning-section">
@@ -94,7 +100,7 @@
             />
           </div>
 
-          <div class="message-footer">
+          <div v-if="!isPending(message) && !isStreamingTail(message)" class="message-footer">
             <span class="time">{{ formatTime(message.created_at) }}</span>
             <el-button
               type="text"
@@ -141,24 +147,8 @@
       </div>
     </div>
 
-    <!-- 正在输入指示器 -->
-    <div v-if="isTyping" class="message-item">
-      <div class="message-bubble assistant">
-        <div class="avatar">
-          <el-avatar :size="36">
-            <el-icon><ChatDotRound /></el-icon>
-          </el-avatar>
-        </div>
-        <div class="content">
-          <div class="role-label">AI助手</div>
-          <div class="typing-indicator">
-            <span class="dot"></span>
-            <span class="dot"></span>
-            <span class="dot"></span>
-          </div>
-        </div>
-      </div>
-    </div>
+    <!-- 说明：流式期间不再额外渲染输入指示器。sendMessageStream/sendVisionMessage
+         都先插入 assistant 占位消息，占位态用三点、出字后用光标，避免出现两个 AI 头像 -->
 
     <!-- 知识依据详情 -->
     <el-dialog v-model="citationVisible" title="知识依据" width="620px" append-to-body>
@@ -201,6 +191,23 @@ const hasSources = (message: Message) => {
     message.metadata?.citations?.length ||
     message.metadata?.retrieved_sources?.length
   )
+}
+
+// 待答占位：助手消息已入列但既无正文也无思考内容，此时只显示三点，不显示空气泡与操作按钮
+const isPending = (message: Message) => {
+  return (
+    message.role === 'assistant' &&
+    props.isTyping &&
+    !message.content &&
+    !message.reasoning_content
+  )
+}
+
+// 流式输出中的最后一条助手消息：用于在正文末尾显示闪烁光标
+const isStreamingTail = (message: Message) => {
+  if (!props.isTyping || message.role !== 'assistant' || !message.content) return false
+  const last = props.messages[props.messages.length - 1]
+  return Boolean(last && last.id === message.id)
 }
 
 const openCitation = (cite: Citation) => {
@@ -520,6 +527,30 @@ const showFeedback = (messageId: string) => {
   padding: 12px 16px;
   background: var(--ag-primary-soft);
   border-radius: 8px;
+}
+
+/* 流式正文末尾的闪烁光标，替代底部独立输入指示器 */
+.text.streaming::after,
+.text.streaming > :last-child::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--ag-primary);
+  animation: caret-blink 1s steps(1) infinite;
+}
+
+/* 有块级子元素时只保留最后一个子元素上的光标，避免另起一行出现两个 */
+.text.streaming:has(> :last-child)::after {
+  content: none;
+  animation: none;
+}
+
+@keyframes caret-blink {
+  0%, 50% { opacity: 1; }
+  50.01%, 100% { opacity: 0; }
 }
 
 .dot {
