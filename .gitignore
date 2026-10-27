@@ -138,3 +138,8 @@ WSYue-ASR/
 agri-wiki/
 miniprogram/
 project_plan_assets/
+
+# 评测脚本的生成产物：旧 reports/ 含废弃泄漏索引口径（92.67、「qa/」前缀等红线数字），
+# 只入库 evaluation/*.py 脚本，reports/ 由 run_all.py 重新生成后按需另存，
+# 不复用历史 JSON，避免误引作废指标。
+evaluation/reports/
