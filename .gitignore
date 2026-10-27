@@ -131,7 +131,14 @@ dmypy.json
 # 若你希望纳入版本库，用 `git add -f <目录>` 强制添加即可。
 # 说明：gitignore 不支持行内注释，注释必须独占一行。
 classification/
-datasets/
+# 数据集：只忽略大体积/可重建的内容，小体积语料登记、QA 数据与脚本入库。
+datasets/speech/corpora/
+datasets/speech/models/
+datasets/images/sources/
+datasets/images/packages/
+datasets/images/yolo/
+datasets/images/manifests/*.jsonl
+*.lnk
 backend/data/
 outputs/
 WSYue-ASR/

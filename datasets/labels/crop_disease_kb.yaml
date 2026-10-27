@@ -1,0 +1,68 @@
+# 作物-病虫害标准词汇表(crop_disease_kb)
+
+本表是图像标注、文本问答、方言采集三线共用的标准名词映射。
+覆盖广东特色作物及常见粮食/蔬菜/果树作物,目标 20+ 种病虫害。
+
+## 使用约定
+- `crop` 列:作物标准名
+- `disease` 列:病虫害标准名
+- `type`:`disease`(病害) / `pest`(虫害) / `healthy`(健康叶——仅用于公开数据集保留)
+- `existing` :当前本地图像源情况(PV=PlantVillage, PD=PlantDoc, WIKI=agri-wiki 已有文字知识)
+
+## 中国(广东)特色作物病虫害 —— 优先采集
+
+| crop | disease | type | existing | 建议来源 |
+|------|---------|------|----------|----------|
+| 水稻 | 稻飞虱 | pest | WIKI | 广东省农科院植保所、地方农技站病虫情报 |
+| 水稻 | 稻瘟病 | disease | 无 | 广东省农科院、全国农技中心 |
+| 水稻 | 水稻纹枯病 | disease | 无 | 广东省农科院、地方农技站 |
+| 水稻 | 稻纵卷叶螟 | pest | 无 | 广东病虫情报、地方农技站 |
+| 水稻 | 二化螟 | pest | 无 | 全国农技中心、地方农技站 |
+| 柑橘 | 柑橘黄龙病 | disease | WIKI | 广东省农科院/华南农业大学、广东省农业农村厅 |
+| 柑橘 | 柑橘红蜘蛛(柑橘全爪螨) | pest | WIKI | 广东病虫情报(8期)、地方农技站 |
+| 柑橘 | 柑橘溃疡病 | disease | 无 | 广东病虫情报、地方农技站 |
+| 柑橘 | 柑橘木虱 | pest | WIKI(黄龙病媒介) | 广东病虫情报 |
+| 荔枝 | 荔枝蒂蛀虫 | pest | WIKI | 广东病虫情报、茂名/湛江农技站 |
+| 荔枝 | 荔枝霜疫霉病 | disease | 无 | 广东病虫情报、地方农技站 |
+| 香蕉 | 香蕉枯萎病(黄叶病) | disease | WIKI | 中国热科院、广东省农业农村厅 |
+| 香蕉 | 香蕉叶斑病 | disease | 无 | 广东病虫情报 |
+| 香蕉 | 香蕉象甲 | pest | 无 | 广东病虫情报 |
+| 玉米 | 草地贪夜蛾 | pest | WIKI | 广东病虫情报、高州/陆丰农技站 |
+| 玉米 | 玉米大斑病 | disease | PD | 全国农技中心 |
+| 玉米 | 玉米灰斑病 | disease | PD | 全国农技中心 |
+| 玉米 | 玉米锈病 | disease | PD | 全国农技中心 |
+
+## 公开数据集已有病虫害(作为增量并入)
+
+| crop | disease | type | existing |
+|------|---------|------|----------|
+| 番茄 | 早疫病 | disease | PV, PD |
+| 番茄 | 晚疫病 | disease | PV, PD |
+| 番茄 | 细菌性斑点病 | disease | PV, PD |
+| 番茄 | 叶霉病 | disease | PV, PD |
+| 番茄 | 斑枯病(Septoria) | disease | PV, PD |
+| 番茄 | 黄化曲叶病毒病 | disease | PV, PD |
+| 番茄 | 花叶病毒病 | disease | PV, PD |
+| 番茄 | 靶斑病(Target Spot) | disease | PV |
+| 番茄 | 二斑叶螨(红蜘蛛) | pest | PV, PD |
+| 辣椒 | 细菌性斑点病 | disease | PV, PD |
+| 马铃薯 | 早疫病 | disease | PV, PD |
+| 马铃薯 | 晚疫病 | disease | PV, PD |
+| 苹果 | 黑星病(疮痂) | disease | PD |
+| 苹果 | 锈病 | disease | PD |
+| 葡萄 | 黑腐病 | disease | PD |
+| 甜橙/甜椒 | 叶斑病 | disease | PD |
+| 大豆 | 叶斑病 | disease | PD |
+| 南瓜 | 白粉病 | disease | PD |
+| 桃 | 桃叶病害(待标定) | disease | PD |
+
+> IP102(102类,含棉铃虫、麦蚜、稻瘟病、稻纵卷叶螟等)下载后,再经本词表映射并入覆盖清单,以补足 20+ 病虫害与国内大宗作物。
+
+## 健康类(保留,用于负样本)
+
+| crop | disease | type | existing |
+|------|---------|------|----------|
+| 番茄 | 健康 | healthy | PV, PD |
+| 辣椒 | 健康 | healthy | PV |
+| 马铃薯 | 健康 | healthy | PV, PD |
+| 苹果/玉米/大豆/草莓等 | 健康 | healthy | PD |
