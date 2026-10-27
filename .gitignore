@@ -124,3 +124,17 @@ dmypy.json
 # Distribution
 *.tar.gz
 *.zip
+
+# ===== 大体积数据 / 产物 / 第三方库（保留在磁盘，绝不入库）=====
+# 以下目录体积大且可重建，误提交会撑爆仓库并拖慢 clone。
+# 注意：agri-wiki（语料核心资产）与 miniprogram（小程序源码）属项目资产，
+# 若你希望纳入版本库，用 `git add -f <目录>` 强制添加即可。
+# 说明：gitignore 不支持行内注释，注释必须独占一行。
+classification/
+datasets/
+backend/data/
+outputs/
+WSYue-ASR/
+agri-wiki/
+miniprogram/
+project_plan_assets/
