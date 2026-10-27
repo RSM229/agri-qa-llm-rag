@@ -42,9 +42,23 @@ def evidence_reply(query, docs):
     return None
 
 
+def _normalize_dose(token: str) -> str:
+    """统一剂量表述的等价写法，避免同一剂量因 '倍液'/'倍' 或大小写差异被误判为越界。
+
+    仅做单位别名归一：'倍液' 与 '倍'、'ml/mL/ML'、'kg/KG'、'g/G' 视为同一单位；
+    不改变任何数值，因此不会放过真正编造的不同数值剂量（安全语义不变）。
+    """
+    t = token.replace("倍液", "倍")
+    t = re.sub(r"ml", "ml", t, flags=re.I)
+    t = re.sub(r"kg", "kg", t, flags=re.I)
+    t = re.sub(r"\bg", "g", t, flags=re.I)
+    return t
+
+
 def check_dose_answer(query, answer, docs):
     if not DOSE_QUESTION.search(query):
         return answer
-    supported = {re.sub(r'\s+', '', value) for sentence in dose_evidence(query, docs) for value in DOSE_VALUE.findall(sentence)}
-    emitted = {re.sub(r'\s+', '', value) for value in DOSE_VALUE.findall(answer)}
+    supported = {_normalize_dose(re.sub(r'\s+', '', value))
+                 for sentence in dose_evidence(query, docs) for value in DOSE_VALUE.findall(sentence)}
+    emitted = {_normalize_dose(re.sub(r'\s+', '', value)) for value in DOSE_VALUE.findall(answer)}
     return DOSE_INSUFFICIENT if emitted - supported else answer
