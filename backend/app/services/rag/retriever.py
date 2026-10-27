@@ -204,15 +204,120 @@ def _enrich_metadata(meta: Dict[str, Any]) -> Dict[str, Any]:
     return meta
 
 
-def _matches_named_subject(query: str, meta: Dict[str, Any]) -> bool:
-    """Match explicit pest metadata, including a source's combined disease title."""
-    name = str(meta.get('pest_disease') or '')
-    crop = str(meta.get('crop') or '')
+# 命名主体匹配用的病害词表：从索引中已标注 pest_disease 的块收集权威病害名，
+# 用于为未标注的 raw 原始情报块在检索时「推导」所属病害主体，使命名主体优先
+# 机制对 raw 层同样生效（此前 raw 3590 块 0 标注，机制形同虚设）。
+_LEXICON_CROP_MAXLEN = 4
+_lexicon_cache: dict = {}
+
+
+def _build_disease_lexicon(store) -> Dict[str, Any]:
+    """从索引元数据收集病害词表（全名 / 去作物前缀核心名 / 作物名）。
+
+    - fulls: 所有已标注的 pest_disease 全名（含作物前缀，如「小麦条锈病」）
+    - core_to_full: 去作物前缀后的核心名 -> 全名（如「条锈病」->「小麦条锈病」）
+    - crops: 索引中出现过的作物名，推导时用于剥离前缀
+    仅扫描一次并缓存（按存储目录 + 文档数失效）。
+    """
+    crops: set = set()
+    fulls: set = set()
+    for d in store._docs:
+        m = (d.get("metadata") or {}) if isinstance(d, dict) else {}
+        pd = str(m.get("pest_disease") or "").strip()
+        c = str(m.get("crop") or "").strip()
+        if pd:
+            fulls.add(pd)
+        if c and len(c) <= _LEXICON_CROP_MAXLEN:
+            crops.add(c)
+    core_to_full: Dict[str, str] = {}
+    for pd in fulls:
+        for part in pd.split("和"):
+            core = part
+            for c in crops:
+                if core.startswith(c) and len(core) > len(c) and len(core[len(c):]) >= 2:
+                    core = core[len(c):]
+                    break
+            if core and len(core) >= 2:
+                existing = core_to_full.get(core)
+                if existing is None or len(pd) > len(existing):
+                    core_to_full[core] = pd
+    return {"fulls": fulls, "core_to_full": core_to_full, "crops": crops}
+
+
+def _get_disease_lexicon(store) -> Dict[str, Any]:
+    # 兼容测试用的 SimpleNamespace 等非真实存储（无 persist_dir 属性）
+    key = getattr(store, "persist_dir", None) or id(store)
+    cached = _lexicon_cache.get(key)
+    if cached is not None and cached[0] == store.count():
+        return cached[1]
+    lex = _build_disease_lexicon(store)
+    _lexicon_cache[key] = (store.count(), lex)
+    return lex
+
+
+def _match_subject_in_text(text: str, lexicon: Dict[str, Any]) -> str:
+    """在文本中匹配词表中的病害名，返回对应的权威全名（无则空串）。"""
+    if not text or not lexicon:
+        return ""
+    best = ""
+    for pd in lexicon["fulls"]:
+        if pd and pd in text and len(pd) > len(best):
+            best = pd
+    for core, full in lexicon["core_to_full"].items():
+        if core and core in text and len(full) > len(best):
+            best = full
+    return best
+
+
+def _subject_name(meta: Dict[str, Any], text: str, lexicon: Dict[str, Any]) -> str:
+    """返回块的病害主体名：优先用已标注元数据，否则从文本按词表推导。"""
+    name = str(meta.get("pest_disease") or "").strip()
+    if name:
+        return name
+    return _match_subject_in_text(text or "", lexicon)
+
+
+def _matches_named_subject(query: str, meta: Dict[str, Any], text: str = "",
+                           lexicon: Dict[str, Any] = None) -> bool:
+    """Match explicit pest metadata, including a source's combined disease title.
+
+    若块自身未标注 pest_disease（如 raw 原始情报），则从文本按词表推导病害
+    主体，使命名主体优先对 raw 层同样生效。
+
+    候选名 = 全名 + （满足护栏的）去作物前缀核心名。护栏：仅当作物前缀确实
+    出现在 query（限定到该作物），或 query 正好是核心名时，才允许用核心名
+    匹配；否则「小麦纹枯病」会误命中「水稻纹枯病」的块（共享核心名 纹枯病），
+    造成跨作物 / 跨主体的错误优先。前缀须 >=2 字，避免「玉米螟」误剥成「螟」
+    误命中「玉米桃蛀螟」。
+    """
+    name = str(meta.get("pest_disease") or "").strip()
+    if not name and lexicon:
+        name = _match_subject_in_text(text or "", lexicon)
     if not name:
         return False
-    if crop and name.startswith(crop) and len(name[len(crop):]) >= 2 and (crop in query or query.strip().rstrip('？?。') == name[len(crop):]):
-        name = name[len(crop):]
-    return any(part and part in query for part in name.split('和'))
+
+    # 确定用于剥离作物前缀的作物：优先 meta.crop；否则从词表推导
+    strip_crop = str(meta.get("crop") or "").strip()
+    if not strip_crop and lexicon:
+        for c in lexicon["crops"]:
+            if c and name.startswith(c) and len(name) > len(c) and len(name[len(c):]) >= 2:
+                strip_crop = c
+                break
+
+    # 候选名：全名 + 满足护栏的核心名。护栏：仅当作物前缀出现在 query，或
+    # query 正好是核心名时，才允许用核心名匹配，避免跨作物误命中
+    # （如「小麦纹枯病」误命中「水稻纹枯病」共享核心名 纹枯病）。
+    candidates = [name]
+    if strip_crop and name.startswith(strip_crop) and len(name) > len(strip_crop) \
+            and len(name[len(strip_crop):]) >= 2:
+        core = name[len(strip_crop):]
+        if strip_crop in query or query.strip().rstrip("？?。") == core:
+            candidates.append(core)
+
+    for cand in candidates:
+        if cand and (cand in query or any(p in query for p in cand.split("和"))):
+            return True
+    return False
 
 
 def retrieve(
@@ -276,11 +381,17 @@ def retrieve(
         if filtered:
             merged = filtered
 
-    # Copied general precautions can mention other diseases. Prefer an explicitly
-    # named subject when vetted metadata is available; retain broad fallback otherwise.
-    requested_years = set(re.findall(r'(?:19|20)\d{2}', query))
+    # 病害词表（从已标注块收集），使 raw 原始情报也能按文本推导命名主体
+    lexicon = _get_disease_lexicon(store)
+
+    # 命名主体优先：优先命中所查询病害的「专属」块。vetted 元数据缺失时
+    # （raw 层 3590 块原本 0 标注），改用词表从块文本推导病害主体，让 raw
+    # 情报也能被优先命中，而非只能作为宽泛兜底。
+    # hard 模式用于复现旧行为（pre-10-23）：旧实现没有文本推导，raw 块不会被
+    # 识别为命名主体，故 hard 模式下不传词表（不推导），保证可精确复现。
+    subj_lexicon = None if _NAMED_SUBJECT_MODE == "hard" else lexicon
     specific = [r for r in merged
-                if _matches_named_subject(query, r.get('metadata') or {})
+                if _matches_named_subject(query, r.get('metadata') or {}, r.get('text', ''), subj_lexicon)
                 and (not historical_question or
                      str((r.get('metadata') or {}).get('source_year', '')) in requested_years)]
     if specific and _NAMED_SUBJECT_MODE != "none":
@@ -292,22 +403,21 @@ def retrieve(
             # 带 pest_disease 元数据的块；而该元数据仅由 knowledge-meta 注入，
             # 全库 7927 块中只有 151 块（1.9%）具备，且**全部在 wiki 层，
             # raw 层 3590 块一个都没有**。后果是概念页/词条页一进召回池，
-            # 所有 raw 原始情报（病虫情报、新闻稿、技术方案原文）被整体剔除，
-            # top-k 从 3 条坍缩成 1 条。实测 10-13 新增 35 个 concepts 页后
-            # 不 rerank 口径 hit@3 由 95.67% 掉到 92.67%（300 抽样，
-            # 9 条退化全部为此模式：期望 raw 层、实得 concepts/entities）。
-            # 这里保留「命名主体优先」的原意（specific 排前），但让其余候选按原
-            # 融合序补后，使 raw 情报仍可进入 top-k，也让重排器有机会重新裁决。
-            # 生产口径（rerank=true）实测：hit@1 85.0->89.17、hit@3 89.17->95.83、
-            # hit@5 90.83->97.5（120 抽样），代价是重排候选变多、延迟 +17%。
+            # 所有 raw 原始情报被整体剔除，top-k 坍缩。现已为 raw 增加「文本
+            # 推导命名主体」：raw 块若文本含所查病害名即进入 specific，但仍按
+            # 软优先（specific 排前、其余按原序补后）保留兜底，不退化。
             _specific_ids = {id(r) for r in specific}
             merged = specific + [r for r in merged if id(r) not in _specific_ids]
 
-    merged = _cover_comparison_subjects(query, merged, top_k)
+    merged = _cover_comparison_subjects(query, merged, top_k, lexicon)
 
     out = []
     for r in merged[:top_k]:
         meta = _enrich_metadata(dict(r.get("metadata") or {}))
+        if not meta.get("pest_disease"):
+            derived = _match_subject_in_text(r.get("text", ""), lexicon)
+            if derived:
+                meta["pest_disease"] = derived
         out.append({
             "text": clean_retrieval_text(r["text"]),
             "source": meta.get("source", ""),
@@ -403,12 +513,13 @@ def retrieve_with_rerank(
     return _cover_comparison_subjects(query, ranked, top_k)
 
 
-def _cover_comparison_subjects(query, ranked, top_k):
+def _cover_comparison_subjects(query, ranked, top_k, lexicon=None):
     groups = {}
     for item in ranked:
         meta = item.get('metadata') or {}
-        if _matches_named_subject(query, meta):
-            groups.setdefault(meta['pest_disease'], []).append(item)
+        if _matches_named_subject(query, meta, item.get('text', ''), lexicon):
+            subject = _subject_name(meta, item.get('text', ''), lexicon) or meta.get('pest_disease', '')
+            groups.setdefault(subject, []).append(item)
     if len(groups) < 2:
         return ranked[:top_k]
     # Reserve each explicitly named subject's substantive control paragraph.
