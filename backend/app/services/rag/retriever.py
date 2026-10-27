@@ -372,10 +372,21 @@ def retrieve(
         return []
 
     pool = max(top_k * 4, 20)
-    requested_years = set(re.findall(r'((?:19|20)\d{2})年', query))
-    allowed = ({i for i, d in enumerate(store._docs)
-                if source_years(d.get('metadata') or {}) & requested_years}
-               if requested_years else None)
+    # 抽取 query 中的明确年份（带不带「年」字都识别，与下方 historical_question 判定保持一致）
+    requested_years = set(re.findall(r'(?:19|20)\d{2}', query))
+    # 年份软偏好：仅当库里确有「显式标注了该年份」的块时才收紧候选池，否则不做年份
+    # 过滤。全库仅极少数块带 source_year，若硬性只保留「标注且匹配」的块，年份查询会
+    # 大面积漏查、甚至因无匹配标注而整体返回空（退化）。未标注年份的相关块应保留。
+    year_annotated = {i for i, d in enumerate(store._docs)
+                      if (d.get('metadata') or {}).get('source_year')}
+    year_match = {i for i, d in enumerate(store._docs)
+                  if requested_years and source_years(d.get('metadata') or {}) & requested_years}
+    if year_match:
+        # 保留「匹配年份」与「年份未标注」的块；明确标注了其他年份的块排除。
+        allowed = year_match | (set(range(store.count())) - year_annotated)
+    else:
+        # 库里没有该年份的标注块 → 不做年份过滤，避免退化/全空。
+        allowed = None
     if allowed is not None and not allowed:
         return []
     historical_question = bool(re.search(r'(?:19|20)\d{2}年?|历史|往年|去年|前年|当年|过去|回顾', query))
@@ -427,8 +438,7 @@ def retrieve(
     subj_lexicon = None if subj_mode == "hard" else lexicon
     specific = [r for r in merged
                 if _matches_named_subject(query, r.get('metadata') or {}, r.get('text', ''), subj_lexicon)
-                and (not historical_question or
-                     str((r.get('metadata') or {}).get('source_year', '')) in requested_years)]
+                and _year_ok_for_historical(r.get('metadata') or {}, historical_question, requested_years)]
     if specific and subj_mode != "none":
         if subj_mode == "hard":
             # 旧行为（2026-10-13 前）：命名主体直接替换整个候选池。
@@ -547,6 +557,23 @@ def retrieve_with_rerank(
         return candidates
     ranked = _rerank(query, candidates, len(candidates), rerank_model=rerank_model)
     return _cover_comparison_subjects(query, ranked, top_k)
+
+
+def _year_ok_for_historical(meta: Dict[str, Any], historical_question: bool,
+                            requested_years: set) -> bool:
+    """历史/年份查询时，判断块能否进入「命名主体优先」候选池。
+
+    - 非历史查询：无年份约束，恒 True。
+    - 泛历史查询（命中历史词但未指明具体年份）：不做年份收窄，恒 True。
+    - 含具体年份且块未标注年份：保留（无法确认其不属于该年份，避免漏查）。
+    - 含具体年份且块标注了其他年份：排除（明确不属于所问年份）。
+    """
+    if not historical_question or not requested_years:
+        return True
+    sy = (meta or {}).get('source_year')
+    if not sy:
+        return True
+    return str(sy) in requested_years
 
 
 def _cover_comparison_subjects(query, ranked, top_k, lexicon=None):
