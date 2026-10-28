@@ -198,8 +198,12 @@ def _default_endpoint():
 
 
 def chat_completion(base_url, api_key, model, messages,
-                    max_tokens=1024, temperature=0.3, timeout=180, retries=1) -> str:
-    """OpenAI 兼容 chat/completions 调用。失败重试后仍失败则抛 LLMRequestError。"""
+                    max_tokens=1024, temperature=0.3, timeout=180, retries=1,
+                    extra=None) -> str:
+    """OpenAI 兼容 chat/completions 调用。失败重试后仍失败则抛 LLMRequestError。
+
+    extra: 额外请求体字段,用于服务商专属开关(如 enable_thinking)。
+    """
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
@@ -209,6 +213,8 @@ def chat_completion(base_url, api_key, model, messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if extra:
+        payload.update(extra)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = json.dumps(payload).encode("utf-8")
 
@@ -319,7 +325,7 @@ def _parse_yes_no(value, field):
     raise LLMRequestError(f"judge 字段 {field} 无法解析: {v!r}")
 
 
-def llm_judge(base_url, api_key, judge_model, gt, answer):
+def llm_judge(base_url, api_key, judge_model, gt, answer, extra=None):
     """LLM 判定。任何失败都抛异常,不再静默回落 keyword_judge。
 
     旧实现 except 后返回 (keyword_judge(...), False),会把 judge 失败伪装成
@@ -328,7 +334,7 @@ def llm_judge(base_url, api_key, judge_model, gt, answer):
     prompt = JUDGE_PROMPT.format(gt=gt[:1500], answer=answer[:1500])
     resp = chat_completion(base_url, api_key, judge_model,
                            [{"role": "user", "content": prompt}],
-                           max_tokens=30, temperature=0, retries=1)
+                           max_tokens=200, temperature=0, retries=1, extra=extra)
     m = re.search(r"\{.*\}", resp, re.S)
     if not m:
         raise LLMRequestError(f"judge 返回不含 JSON: {resp[:120]!r}")
@@ -445,6 +451,13 @@ def evaluate(args, base_url, api_key, model):
     if judge_mode == "llm" and not args.judge_model:
         print(f"[cmp] 注意: 未指定 --judge-model,judge 复用生成模型 {model} 自评,存在同源偏差")
 
+    # 推理型模型(通义 qwen3.7/3.8、deepseek-v4 等)默认先产出 reasoning_content,
+    # token 全被思考过程吃掉后 content 返回空串,表现为"模型返回空内容"而中断整轮评测。
+    # enable_thinking=false 让模型直接作答;非通义系服务商会忽略该字段。
+    llm_extra = {"enable_thinking": False} if getattr(args, "disable_thinking", False) else None
+    if llm_extra:
+        print("[cmp] 已关闭模型思考模式(enable_thinking=false)")
+
     stats = {k: {"n": 0, "accurate": 0, "hallucinated": 0,
                  "cited": 0, "cited_valid": 0,
                  "spec_total": 0, "spec_unsupported": 0,
@@ -466,10 +479,11 @@ def evaluate(args, base_url, api_key, model):
                 t0 = time.time()
                 answer = chat_completion(base_url, api_key, model, messages,
                                          max_tokens=args.max_tokens, temperature=0.2,
-                                         timeout=args.timeout)
+                                         timeout=args.timeout, extra=llm_extra)
                 lat = time.time() - t0
                 if judge_mode == "llm":
-                    accurate, hallucinated = llm_judge(base_url, api_key, judge_model, gt, answer)
+                    accurate, hallucinated = llm_judge(base_url, api_key, judge_model,
+                                                       gt, answer, extra=llm_extra)
                 else:
                     accurate, hallucinated = keyword_judge(gt, answer), False
             except LLMRequestError as e:
@@ -556,6 +570,7 @@ def _build_report(stats, args, model, judge_model, judge_mode, sample_n,
             "initial_k": settings.RAG_INITIAL_K,
             "min_score": settings.RAG_MIN_SCORE,
             "local_only": settings.LOCAL_ONLY,
+            "disable_thinking": bool(getattr(args, "disable_thinking", False)),
             "prompt_variant": getattr(args, "prompt_variant", "auto"),
             "source_alias_loaded": alias_loaded,
             "index_generation": _index_generation(),
@@ -640,6 +655,10 @@ def main():
     ap.add_argument("--prompt-variant", choices=["auto", "local", "full"], default="auto",
                     help="C 的提示词版本。auto 跟随 settings.LOCAL_ONLY(默认,与线上一致);"
                          "local=精简版+300字截断(本地小模型);full=完整版(云端大模型)")
+    ap.add_argument("--disable-thinking", action="store_true",
+                    help="请求体注入 enable_thinking=false。推理型模型(通义 qwen3.7/3.8、"
+                         "deepseek-v4 等)默认先产出 reasoning_content,token 被思考过程吃光后 "
+                         "content 返回空串,会以\"模型返回空内容\"中断评测;非通义系服务商会忽略此字段")
     ap.add_argument("--report-dir", default=os.path.join(_ROOT, "evaluation", "reports"))
     args = ap.parse_args()
 
