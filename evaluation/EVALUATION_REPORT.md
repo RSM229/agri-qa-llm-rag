@@ -66,28 +66,59 @@
 
 ## 二、三方对比实验（国创赛核心数据）
 
-对比配置：
-- **通用大模型**：DeepSeek-chat，无任何检索，中性 system prompt
-- **普通RAG**：同向量库，纯向量检索 top-k，通用参考资料 prompt（无领域约束）
-- **本系统(农业垂域RAG)**：两阶段检索+重排序，农业垂域 prompt，结构化溯源输出
+> ⚠️ **本节数字全部作废，待重跑（2026-10-28）**
+>
+> 原脚本 `evaluation/comparison_eval.py` 存在五处会系统性扭曲结论的缺陷，已于 2026-10-28 修复：
+> ① 配置 B 用 `retrieve()` 的嵌套结构，而命中判定读 `d["source"]`，**B 的 hit@1 恒为 0**（原表 "≈90.8%" 属事后推断，不是实测）；
+> ② 名为 hit@1，实际统计"任意一条命中"，等价于 hit@k；
+> ③ 生成/judge 失败被 `continue` 跳过，失败样本不进分母，n 静默变小、指标虚高；
+> ④ judge 失败回落 `keyword_judge` 且幻觉恒为 `False`，系统性压低幻觉率；
+> ⑤ 配置 C 硬编码 `retrieve_with_rerank`，与线上 `retrieve_with_details(rerank=配置)+RAG_MIN_SCORE` 不一致；`citation_rate` 还把提示词明令禁止的「【参考来源】」算作引用。
+>
+> 因此下表**只作历史记录保留，不得写入论文、答辩或申报材料**。
 
-| 指标 | 通用大模型 | 普通RAG | 本系统(农业垂域RAG) | 本系统优势 |
+**历史口径（作废）**：
+
+- 通用大模型：DeepSeek-chat，无任何检索，中性 system prompt
+- 普通RAG：旧脚本纯向量检索，通用参考资料 prompt
+- 本系统：旧脚本两阶段检索+重排序，农业垂域 prompt
+
+| 指标 | 通用大模型 | 普通RAG | 本系统 | 备注 |
 |---|---:|---:|---:|---|
-| 专业回答准确性 | 10.0% | 40.0% | **45.0%** | +350%(vs 通用) |
-| 知识检索相关性 hit@1 | — | ≈90.8% | **90.83%** | 诚实索引上普通RAG与本系统接近（重排净效应≈0）；旧 95%/90% 源于泄漏索引，已作废 |
-| 来源可追溯率 | 0.0% | 5.0% | **100.0%** | 溯源优势核心 |
-| 幻觉率(越低越好) | 65.0% | 55.0% | **55.0%** | 降低15.4%(vs 通用) |
-| 平均响应时间 | 3.82s | 1.63s | **3.25s** | 优于通用大模型 |
+| 专业回答准确性 | 10.0% | 40.0% | 45.0% | 旧脚本，失败样本可能未计入分母 |
+| 知识检索相关性 hit@1 | — | ≈90.8% | 90.83% | B 为推断值，见缺陷① |
+| 来源可追溯率 | 0.0% | 5.0% | 100.0% | 旧判据含「【参考来源】」，见缺陷⑤ |
+| 幻觉率(越低越好) | 65.0% | 55.0% | 55.0% | judge 失败被记为"无幻觉"，见缺陷④ |
+| 平均响应时间 | 3.82s | 1.63s | 3.25s | 跳过失败请求后偏乐观 |
 
-> 测评环境：20条农业问题样本（seed=42），生成模型 DeepSeek-chat，LLM Judge 判定。
+**重跑口径（新脚本，2026-10-28 起）**：
 
-> ⚠️ **口径说明（2026-10-27）**：本节「知识检索相关性 hit@1」旧值 95%/90% 来自含 QA 泄漏的索引，**已作废**，诚实口径见上表（普通RAG 与本系统均 ≈90.83%，重排净效应≈0）。专业准确性 45% / 来源可追溯率 100% / 幻觉率 55% 三项由 LLM Judge 判定，受检索泄漏影响相对小，但**仍须在诚实索引 + 当前配置（重排默认关）下用可用 LLM 重跑复核**（当前后端 LLM 密钥已轮换为占位 `CHANGE_ME`，需配置真实密钥后复测）。
+| 指标 | 类型 | 定义 |
+|---|---|---|
+| hit@1 / hit@k | 程序化 | top1 / 任一条命中标准来源（`source_match` 识别 raw↔摘要同源） |
+| 检索为空率 | 程序化 | `RAG_MIN_SCORE=0.2` 过滤后无资料的比例 |
+| citation_rate | 程序化 | 回答含 `[n]` 编号的比例（`【参考来源】` 不再计入） |
+| citation_validity | 程序化 | 编号全部落在实际资料条数内的比例 |
+| unsupported_specifics | 程序化 | 剂量/浓度/比例等「数字+计量单位」在模型实际看到的资料中无据的比例 |
+| accuracy / hallucination_rate | LLM 判定 | judge 失败即中止，不再降级 |
 
-**关键结论：**
-1. **来源可追溯率 100%** —— 本系统回答均包含 [n] 编号引用 + 【参考来源】，通用大模型与普通RAG几乎无法溯源，这是面向农业生产的信任基础。
-2. **准确性提升 350%** —— 从通用大模型的 10% 提升至 45%，主因农业垂域知识库+检索增强提供事实依据。
-3. **幻觉率降低 15%** —— 通用大模型存在大量编造具体农药剂量/数据的问题，本系统在检索到知识时能准确引用。
-4. **时效性病虫情报问题**是主要失分项（约占样本 40%），知识库中时效性内容不足，模型拒答后被计为不准确，属于知识库持续建设范畴。
+配置 B 与 C 现在走同一条检索链路（只差提示词），重排状态由 `RAG_RERANK` 决定并在报告 meta 记录，`prompt` 的增益可单独归因。
+
+重跑（容器内，详见脚本 docstring）：
+
+```bash
+docker run --rm -w /app -v $PWD/backend:/app -v $PWD/evaluation:/app/evaluation \
+  -v $PWD/datasets:/data/qa:ro -v $PWD/agri-wiki:/data/agri-wiki:ro \
+  -v "$HOME/.cache/huggingface:/root/.cache/huggingface:ro" \
+  -e RAG_PERSIST_DIR=/app/data/vector_store -e HF_HUB_OFFLINE=1 rag-backend \
+  python -m evaluation.comparison_eval --sample 20 \
+    --qa-path /data/qa/text/qa/qa_pairs_full.jsonl \
+    --wiki-sources /data/agri-wiki/wiki/sources \
+    --base-url http://host.docker.internal:11434/v1 --api-key ollama --model qwen2.5:latest
+```
+
+> ⚠️ 镜像当前**未安装 `datasets`**（`pip show datasets` 无输出），容器内检索会在 `get_store` 处直接失败；补装须钉版本，否则 pip 会把 `huggingface-hub` 升到 2.x 打坏 `transformers`：
+> `pip install "datasets==2.21.0" "huggingface-hub==0.36.2"`。该依赖应补进 Dockerfile。
 
 ---
 
