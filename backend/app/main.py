@@ -99,7 +99,12 @@ def health_check():
     # （例如向量库目录被空挂载覆盖时，配置仍为真，但检索会静默退化成纯大模型回答）。
     # 这里直接探测索引文件，把"假健康"暴露出来。LocalVectorStore 构造只做文件读取，
     # 不加载 torch/sentence-transformers，对 health 路径零额外开销。
-    rag_status = {"enabled": settings.RAG_ENABLED, "index_loaded": False, "document_count": 0}
+    rag_status = {
+        "enabled": settings.RAG_ENABLED,
+        "index_loaded": False,
+        "document_count": 0,
+        "embedder_available": False,
+    }
     if settings.RAG_ENABLED:
         try:
             from app.services.rag.indexer import DEFAULT_PERSIST_DIR, EMBED_MODEL
@@ -115,6 +120,24 @@ def health_check():
                 rag_status["warning"] = "索引为空或向量未加载，检索将退化为纯大模型回答"
         except Exception as exc:  # pragma: no cover - 仅用于暴露问题
             rag_status["error"] = str(exc)
+
+        # 只探测 embedding 后端能否 import（不加载权重，进程内零开销）。
+        # 必须单独校验：索引文件完好但 sentence-transformers/datasets 缺失时，前一项
+        # 依然报 index_loaded=true，而实际检索必然失败——这正是"健康但不可用"的来源。
+        try:
+            from app.services.rag.retriever import embedder_status
+
+            ok, why = embedder_status()
+            rag_status["embedder_available"] = ok
+            if not ok:
+                rag_status["embedder_error"] = why
+                rag_status["warning"] = "向量化后端不可用，检索将退化为纯大模型回答"
+        except Exception as exc:  # pragma: no cover - 仅用于暴露问题
+            rag_status["embedder_error"] = str(exc)
+
+        rag_status["ready"] = bool(
+            rag_status["index_loaded"] and rag_status["embedder_available"]
+        )
 
     return {
         "status": "ok",

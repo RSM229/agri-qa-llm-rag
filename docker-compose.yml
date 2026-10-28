@@ -45,6 +45,15 @@ services:
       # 不要挂载 ./data:/app/data：顶层 data/ 为空目录，会覆盖镜像内 /app/data，
       # 使 vector_store 找不到索引而静默退化为纯大模型作答（health 仍报 rag_enabled）。
       # 当前索引由上面的 ./backend:/app 提供，即 backend/data/vector_store。
+      #
+      # BGE 向量模型的权重来自宿主机 HF 缓存，必须只读挂入，否则容器内加载失败。
+      # 宿主路径因机器而异（本机为 C:/Users/CSM/.cache/huggingface），故用变量覆盖：
+      #   项目根 .env 写 HF_CACHE_DIR=...，或 shell 前缀 HF_CACHE_DIR=... docker compose up
+      # 未设置时退回 ./.hf-cache（空目录会导致模型加载失败，仅作占位提示）。
+      - ${HF_CACHE_DIR:-./.hf-cache}:/root/.cache/huggingface:ro
+      # 方言 ASR 权重由宿主机下载，不打入镜像；缺这两个挂载则客家话/粤语识别不可用。
+      - ./datasets/speech/models/hakka_ttasr:/opt/hakka-ttasr:ro
+      - ./WSYue-ASR:/opt/wsyue-asr:ro
     ports:
       - "8000:8000"
     depends_on:

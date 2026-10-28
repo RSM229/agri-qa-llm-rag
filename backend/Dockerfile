@@ -35,7 +35,11 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制依赖文件
-COPY requirements.txt .
+# requirements.lock.txt 是完整环境快照（131 包），requirements.txt 只保留 11 个直接依赖。
+# 必须按 lock 安装：requirements.txt 与真实环境严重脱节（缺 httpx / python-multipart /
+# openai / pdfplumber / alembic 等，fastapi、pydantic 主版本也不同），只按它构建会得到
+# "build 成功但起不来"的镜像。详见 requirements.lock.txt 顶部说明。
+COPY requirements.txt requirements.lock.txt ./
 
 # 先装 CPU 版 PyTorch (BGE 向量化 / MobileNetV3 分类 / YOLO 检测共用)。
 # 必须显式指定 CPU 源: 默认 PyPI 的 Linux wheel 是 CUDA 版, 会带入数 GB 的
@@ -50,7 +54,16 @@ RUN pip install --no-cache-dir \
       torch==2.14.0+cpu torchvision==0.29.0+cpu
 
 # 安装其余Python依赖 (torch 已满足版本约束, 不会被重复安装成 CUDA 版)
-RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.lock.txt
+
+# 校验向量检索链路的两块基石, 缺任何一块都会让 RAG 静默退化为纯大模型作答:
+#   - sentence-transformers: 直接依赖, retriever 用它编码查询
+#   - datasets: 它并非显式依赖, 但 sentence_transformers 在 model_card.py 顶层就
+#     `from datasets import Dataset`, 缺包会让整包导入失败, 报错还被 retriever 吞成
+#     "sentence-transformers not installed", 排查时极易误判。
+# 放在这里做构建期断言: 依赖缺失直接让 build 失败, 而不是上线后才发现检索不可用。
+RUN python -c "import datasets, sentence_transformers, transformers, httpx; \
+print('deps ok', datasets.__version__, sentence_transformers.__version__, transformers.__version__)"
 
 # 本地病虫害检测 (Ultralytics YOLO11) —— 本地图像识别的检测通道。
 # 必须同时约束 opencv 与 numpy: ultralytics 默认会拉 opencv-python 5.x, 而它强制

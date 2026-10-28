@@ -17,10 +17,18 @@ import numpy as np
 # 强制离线:embedding 模型已在构建索引时下载到本地缓存,避免运行时联网校验
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+# 记录 import 失败的真实原因。踩过的坑: 镜像缺 datasets 时 sentence_transformers
+# 在 model_card.py 顶层 `from datasets import Dataset` 就失败, 表现为
+# ImportError("cannot import name 'Dataset' from 'datasets' ...") 或干脆
+# ModuleNotFoundError, 而下面的 get_store 只会说 "sentence-transformers not installed",
+# 排查时极易误判成"没装向量库"。保留原始信息供 /api/health 与日志定位。
 try:
     from sentence_transformers import SentenceTransformer
-except ImportError:
+except ImportError as _exc:
     SentenceTransformer = None
+    _EMBED_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+else:
+    _EMBED_IMPORT_ERROR = ""
 
 try:
     from sentence_transformers import CrossEncoder
@@ -183,6 +191,17 @@ def _fuse(vector_hits: List[Dict[str, Any]],
     return ordered[:limit]
 
 
+def embedder_status() -> Tuple[bool, str]:
+    """向量化后端是否可用,以及不可用的原因。
+
+    只反映 import 是否成功,不加载模型、不读权重,health 路径零额外开销。
+    注意: 返回 True 不等于模型权重存在——权重缺失要到首次检索才暴露,那是另一类故障。
+    """
+    if SentenceTransformer is None:
+        return False, _EMBED_IMPORT_ERROR or "sentence-transformers 未安装"
+    return True, ""
+
+
 def get_store(
     persist_dir: str = DEFAULT_PERSIST_DIR,
     embed_model: str = EMBED_MODEL,
@@ -196,7 +215,14 @@ def get_store(
         return store, model
 
     if SentenceTransformer is None:
-        raise ImportError("sentence-transformers not installed")
+        detail = _EMBED_IMPORT_ERROR or "包未安装"
+        raise ImportError(
+            "sentence-transformers 不可用 (" + detail + ")。"
+            "若报的是 datasets 相关错误, 说明镜像缺少 datasets 包: "
+            "sentence_transformers 的 model_card.py 顶层执行 "
+            "`from datasets import Dataset`, 缺包会导致整包导入失败, "
+            "进而使检索静默退化为纯大模型作答。"
+        )
 
     store = LocalVectorStore(persist_dir, embed_model)
     model = SentenceTransformer(embed_model)

@@ -90,6 +90,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 > - sentence-transformers 首次加载 `BAAI/bge-base-zh-v1.5` 会联网下载模型，耗时较长，需网络可达。
 > - 容器部署时 Ollama 走宿主服务，`OLLAMA_BASE_URL` 须设为 `http://host.docker.internal:11434`（compose 已配 `extra_hosts`）。
 > - **不要把顶层 `./data` 挂到 `/app/data`**：空目录会覆盖容器内索引，RAG 静默退化为纯大模型。
+> - **必须把宿主的 HuggingFace 缓存只读挂进容器**（BGE 权重来源）：compose 里为 `${HF_CACHE_DIR:-./.hf-cache}:/root/.cache/huggingface:ro`，在项目根 `.env` 写 `HF_CACHE_DIR=...`（本机为 `C:/Users/CSM/.cache/huggingface`）。漏挂会让模型加载失败，表现同样是"静默退化"。
 
 ### 2.4 启动校验
 
@@ -99,7 +100,26 @@ curl http://127.0.0.1:8000/api/health
 
 返回 `{"storage":"ok", "rag_enabled":true, ...}` 即启动成功。
 
-> ⚠️ `rag_enabled:true` **不等于** RAG 真的在工作——索引目录缺失时它也会是 true，此时系统会静默退化为纯大模型作答。真正的判据是：发起一次流式问答，响应中出现 `sources` 事件（前端显示引用来源）。只有正文没有来源，说明索引没加载。
+> ⚠️ `rag_enabled:true` **不等于** RAG 真的在工作。除索引目录缺失外，还有一种更隐蔽的失败：镜像里缺 `sentence-transformers` 或它的隐式依赖 `datasets`，此时**索引文件完好、`index_loaded` 仍为 true**，但任何检索都会抛 `ImportError` 并被吞掉，退化为纯大模型作答。
+>
+> 现在 `/api/health` 的 `rag` 字段会单独给出 `embedder_available`（向量化后端能否 import）与 `ready`（= `index_loaded && embedder_available`）。**`rag.ready:true` 且流式响应里出现 `sources` 事件**，才算 RAG 真正生效。
+
+---
+
+### 2.5 容器化部署（Docker Compose）
+
+```bash
+# 项目根目录；HF_CACHE_DIR 写在根 .env（见下），避免容器重建后丢掉模型缓存挂载
+docker compose up -d --build
+```
+
+容器化的三个必须项，缺任何一个都会让 RAG "看着正常、实际不工作"：
+
+1. **挂载宿主的 HuggingFace 缓存**：`${HF_CACHE_DIR:-./.hf-cache}:/root/.cache/huggingface:ro`。BGE 权重来自宿主缓存，不挂则模型加载失败。根 `.env` 写 `HF_CACHE_DIR=你的路径`。
+2. **不要挂 `./data:/app/data`**：顶层 `data/` 是空目录，会覆盖容器内索引。
+3. **按 `backend/requirements.lock.txt` 构建**：`backend/requirements.txt` 只有 11 个直接依赖，与真实环境脱节（缺 `httpx`、`python-multipart`、`openai` 等 60 余个包，`fastapi`/`pydantic` 主版本也不同）。Dockerfile 已改为安装 lock 文件，并在构建期断言 `datasets`/`sentence-transformers`/`transformers`/`httpx` 可导入——依赖缺失直接 build 失败，而不是上线后才发现检索静默失效。
+
+> 升级依赖的正确顺序：改 `requirements.txt` → 在容器内验证 → `pip freeze` 重新导出 `requirements.lock.txt` → `docker compose build` 复验。
 
 ---
 
