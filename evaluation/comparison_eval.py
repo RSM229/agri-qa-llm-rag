@@ -292,12 +292,21 @@ def _unsupported_specifics(answer, basis):
     return total, bad
 
 
-def _hit_rank(docs, src):
-    """返回首个命中来源的排名(1-based),未命中返回 0。"""
-    if not docs or not src:
+def _hit_rank(docs, expected_srcs):
+    """返回首个命中来源的排名(1-based),未命中返回 0。
+
+    expected_srcs 为期望来源**列表**:自然问答集 20.5%(24/117) 的条目人工标注了
+    多个同样有效的来源(如「玉米螟用天敌治」对应 玉米螟.md + 赤眼蜂.md +
+    夜蛾黑卵蜂.md),检索命中其中任一条即算命中。只读单字段 `source` 会系统性低估
+    (实测 hit@1 62.39% vs 多来源口径 67.52%)。
+    同一性判定仍走 source_match.match_any,本函数不放宽任何匹配规则。
+    """
+    srcs = [s for s in (expected_srcs or []) if s]
+    if not docs or not srcs:
         return 0
     for i, d in enumerate(docs, 1):
-        if _source_match(src, [str(d.get("source") or "")]):
+        got = str(d.get("source") or "")
+        if any(_source_match(exp, [got]) for exp in srcs):
             return i
     return 0
 
@@ -476,7 +485,9 @@ def evaluate(args, base_url, api_key, model):
     for idx, row in enumerate(sample, 1):
         q = row.get("question", "")
         gt = row.get("answer", "")
-        src = row.get("source", "")
+        # 期望来源取列表:自然集 20.5% 条目人工标注了多个同样有效的来源,
+        # 只读单字段 source 会系统性低估命中率(与 natural_qa_eval.py 口径对齐)。
+        srcs = row.get("sources") or ([row["source"]] if row.get("source") else [])
         if not q or len(q.strip()) < 4:
             continue
         print(f"  [{idx}/{len(sample)}] {q[:36]}...")
@@ -510,7 +521,7 @@ def evaluate(args, base_url, api_key, model):
                 st["retrievable"] += 1
                 if not docs:
                     st["empty"] += 1
-                rank = _hit_rank(docs, src)
+                rank = _hit_rank(docs, srcs)
                 st["hit1"] += 1 if rank == 1 else 0
                 st["hitk"] += 1 if rank > 0 else 0
 

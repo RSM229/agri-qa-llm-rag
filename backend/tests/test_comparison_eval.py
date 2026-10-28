@@ -83,22 +83,51 @@ class TestSpecificsDetection(unittest.TestCase):
 class TestHitRank(unittest.TestCase):
     def test_top1_hit_returns_one(self):
         docs = [{"source": "concepts/稻瘟病.md"}, {"source": "concepts/纹枯病.md"}]
-        self.assertEqual(ce._hit_rank(docs, "concepts/稻瘟病.md"), 1)
+        self.assertEqual(ce._hit_rank(docs, ["concepts/稻瘟病.md"]), 1)
 
     def test_second_position_is_not_hit_at_one(self):
         # 核心断言:hit@1 只看第一条,不能拿「任意一条命中」冒充
         docs = [{"source": "concepts/纹枯病.md"}, {"source": "concepts/稻瘟病.md"}]
-        self.assertEqual(ce._hit_rank(docs, "concepts/稻瘟病.md"), 2)
+        self.assertEqual(ce._hit_rank(docs, ["concepts/稻瘟病.md"]), 2)
 
     def test_no_hit_returns_zero(self):
         docs = [{"source": "concepts/纹枯病.md"}]
-        self.assertEqual(ce._hit_rank(docs, "concepts/稻瘟病.md"), 0)
+        self.assertEqual(ce._hit_rank(docs, ["concepts/稻瘟病.md"]), 0)
 
     def test_nested_metadata_structure_is_invisible(self):
         # retrieve() 的嵌套结构取不到 source,正是旧实现 B 恒为 0 的原因;
         # 现在 B 统一走 retrieve_with_details,该结构不应再出现
         docs = [{"text": "x", "metadata": {"source": "concepts/稻瘟病.md"}, "score": 0.5}]
+        self.assertEqual(ce._hit_rank(docs, ["concepts/稻瘟病.md"]), 0)
+
+    def test_any_of_multiple_expected_sources_counts_as_hit(self):
+        """自然集 20.5% 条目标注了多个同样有效的来源,命中任一即算命中。
+
+        只读单字段 source 会系统性低估(实测 hit@1 62.39% vs 多来源 67.52%)。
+        """
+        docs = [{"source": "entities/赤眼蜂.md"}, {"source": "concepts/玉米螟.md"}]
+        expected = ["concepts/玉米螟.md", "entities/赤眼蜂.md", "entities/夜蛾黑卵蜂.md"]
+        # 第一条即命中 expected 中的赤眼蜂 → rank=1
+        self.assertEqual(ce._hit_rank(docs, expected), 1)
+
+    def test_only_secondary_expected_source_hit_still_counts(self):
+        """命中 expected 中排第二的来源也应算命中(顺序无关)。"""
+        docs = [{"source": "entities/夜蛾黑卵蜂.md"}]
+        expected = ["concepts/玉米螟.md", "entities/夜蛾黑卵蜂.md"]
+        self.assertEqual(ce._hit_rank(docs, expected), 1)
+
+    def test_plain_string_must_not_be_iterated_as_chars(self):
+        """防回退:传字符串会被逐字符迭代,导致永不命中(静默变 0)。
+
+        调用方必须传 list;此断言锁住"传字符串不会碰巧通过"。
+        """
+        docs = [{"source": "concepts/稻瘟病.md"}]
         self.assertEqual(ce._hit_rank(docs, "concepts/稻瘟病.md"), 0)
+
+    def test_empty_expected_returns_zero(self):
+        docs = [{"source": "concepts/稻瘟病.md"}]
+        self.assertEqual(ce._hit_rank(docs, []), 0)
+        self.assertEqual(ce._hit_rank(docs, None), 0)
 
 
 class TestJudgeParsing(unittest.TestCase):
@@ -143,7 +172,7 @@ class TestRetrievalAlignment(unittest.TestCase):
             got = ce._retrieve_docs("B", "q")
         self.assertEqual(m.call_count, 1)
         self.assertIn("source", got[0])
-        self.assertEqual(ce._hit_rank(got, "a.md"), 1)
+        self.assertEqual(ce._hit_rank(got, ["a.md"]), 1)
 
     def test_config_a_does_not_retrieve(self):
         with mock.patch("app.services.rag.retriever.retrieve_with_details") as m:
