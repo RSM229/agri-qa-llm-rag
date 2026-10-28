@@ -67,11 +67,13 @@ def list_sessions(
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
     session_type: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 50
+    skip: int = Query(0, ge=0),
+    # 默认给到上限：前端会话列表未传 limit，默认值过小会让历史会话被静默截断
+    limit: int = Query(200, ge=1, le=200)
 ):
     storage = StorageService(db)
-    sessions = storage.get_sessions(current_user["id"], session_type=session_type)
+    # 原先声明了 skip/limit 却没传给 storage，等于全量返回，分页参数形同虚设
+    sessions = storage.get_sessions(current_user["id"], session_type=session_type, skip=skip, limit=limit)
     return [SessionResponse(
         id=s.id,
         title=s.title,
@@ -166,8 +168,9 @@ def get_messages(
     session_id: str,
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
-    limit: int = 0
+    limit: int = Query(0, ge=0, le=500)
 ):
+    """limit=0 表示返回全部消息（本人数据，向后兼容前端取完整上下文）。"""
     storage = StorageService(db)
     session = storage.get_session(session_id)
     if not session or session.user_id != current_user["id"]:

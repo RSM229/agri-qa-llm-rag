@@ -92,8 +92,9 @@ def list_knowledge(
     pest_disease: Optional[str] = Query(None),
     keyword: Optional[str] = Query(None, max_length=100),
     status: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 20
+    # 游客可匿名访问，分页上限必须锁死
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100)
 ):
     storage = StorageService(db)
     # 游客与普通用户只能看到已发布的

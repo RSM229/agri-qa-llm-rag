@@ -622,8 +622,8 @@ def delete_user(username: str, db: Annotated[Session, Depends(get_db)]):
 # Admin endpoints
 @router.get("/users", dependencies=[Depends(require_role(["admin"]))])
 def list_users(
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
     keyword: Optional[str] = Query(None, max_length=100),
     role: Optional[str] = Query(None),
     db: Annotated[Session, Depends(get_db)] = None

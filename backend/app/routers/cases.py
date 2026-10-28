@@ -31,8 +31,9 @@ def list_public_cases(
     current_user: Annotated[Optional[dict], Depends(get_optional_user)],
     db: Annotated[Session, Depends(get_db)],
     crop: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 20,
+    # 公开端点，匿名可访问：必须限制分页上限，否则可一次拉走全表
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
 ):
     storage = StorageService(db)
     cases = storage.get_cases(status="published", crop=crop, skip=skip, limit=limit)

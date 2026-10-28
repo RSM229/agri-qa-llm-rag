@@ -2,7 +2,7 @@ import json
 import logging
 import uuid
 from typing import Annotated, List, Optional, AsyncGenerator
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -163,13 +163,13 @@ def list_my_diagnoses(
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
     status: Optional[str] = None,
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
 ):
     """返回当前用户的诊断历史。"""
     storage = StorageService(db)
     diagnoses = storage.get_diagnoses(
-        status=status, user_id=current_user["id"], skip=skip, limit=min(limit, 100)
+        status=status, user_id=current_user["id"], skip=skip, limit=limit
     )
     return [
         {

@@ -93,11 +93,22 @@ class StorageService:
         self.db.refresh(session)
         return session
 
-    def get_sessions(self, user_id: str, session_type: Optional[str] = None) -> List[ChatSession]:
+    def get_sessions(
+        self,
+        user_id: str,
+        session_type: Optional[str] = None,
+        skip: int = 0,
+        limit: Optional[int] = None,
+    ) -> List[ChatSession]:
         query = self.db.query(ChatSession).filter(ChatSession.user_id == user_id)
         if session_type:
             query = query.filter(ChatSession.session_type == session_type)
-        return query.order_by(desc(ChatSession.updated_at)).all()
+        query = query.order_by(desc(ChatSession.updated_at))
+        if skip:
+            query = query.offset(skip)
+        if limit:
+            query = query.limit(limit)
+        return query.all()
 
     def get_session(self, session_id: str) -> Optional[ChatSession]:
         return self.db.query(ChatSession).filter(ChatSession.id == session_id).first()

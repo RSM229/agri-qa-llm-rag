@@ -90,8 +90,8 @@ def _case_to_response(c) -> dict:
 def list_pending(
     db: Annotated[Session, Depends(get_db)],
     status: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
 ):
     storage = StorageService(db)
     diagnoses = storage.get_diagnoses(status=status, expert_reviewed=False, skip=skip, limit=limit)
@@ -155,8 +155,8 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     status: Optional[str] = Query(None),
     crop: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
 ):
     storage = StorageService(db)
     return [_case_to_response(c) for c in storage.get_cases(status=status, crop=crop, skip=skip, limit=limit)]

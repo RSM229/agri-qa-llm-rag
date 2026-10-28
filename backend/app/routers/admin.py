@@ -86,8 +86,8 @@ def list_logs(
     db: Annotated[Session, Depends(get_db)],
     level: Optional[str] = Query(None),
     module: Optional[str] = Query(None),
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
 ):
     storage = StorageService(db)
     return [_log_to_response(log) for log in storage.get_logs(level=level, module=module, skip=skip, limit=limit)]
