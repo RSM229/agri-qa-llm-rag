@@ -119,8 +119,14 @@ class Settings(BaseSettings):
     SMS_API_KEY: str = ""
     SMS_SIGN_NAME: str = ""
 
-    # CORS
-    CORS_ORIGINS: List[str] = ["*"]
+    # CORS：默认只放行本地开发前端。**不要用 "*"**，否则任何站点都能跨域调接口；
+    # 通配符时 main.py 会自动关闭 allow_credentials 兜底。
+    CORS_ORIGINS: List[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
     # Multi-turn diagnosis: one initial submission plus one follow-up round.
     DIAGNOSIS_MAX_ROUNDS: int = 2

@@ -22,6 +22,62 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
+# ---------- 登录失败频控 ----------
+# 短信侧一直有 60s 间隔 + attempts 上限，密码登录却是无限次尝试，可被离线字典撞库。
+# 这里按「用户名 + 客户端 IP」滑动窗口计数，超限返回 429 并给 Retry-After。
+# 说明：纯内存实现，单进程 uvicorn 下有效；多 worker 部署需换成 Redis。
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_LOGIN_STATE_MAX_KEYS = 2000
+_login_failures: dict = {}
+
+
+def _login_key(username: str, client_ip: str) -> str:
+    return f"{(username or '').strip().lower()}|{client_ip}"
+
+
+def _recent_login_failures(key: str, now: float) -> list:
+    """取出窗口内的失败时间戳，顺带清理过期记录。"""
+    hits = [t for t in _login_failures.get(key, ()) if now - t < _LOGIN_WINDOW_SECONDS]
+    if hits:
+        _login_failures[key] = hits
+    else:
+        _login_failures.pop(key, None)
+    return hits
+
+
+def _prune_login_failures(now: float) -> None:
+    for key in [k for k, stamps in _login_failures.items()
+                if not stamps or now - stamps[-1] > _LOGIN_WINDOW_SECONDS]:
+        _login_failures.pop(key, None)
+
+
+def _assert_login_allowed(key: str) -> None:
+    now = time.time()
+    hits = _recent_login_failures(key, now)
+    if len(hits) < _LOGIN_MAX_FAILURES:
+        return
+    wait = max(1, int(_LOGIN_WINDOW_SECONDS - (now - hits[0])) + 1)
+    raise HTTPException(
+        status_code=429,
+        detail=f"登录失败次数过多，请 {wait} 秒后重试",
+        headers={"Retry-After": str(wait)},
+    )
+
+
+def _record_login_failure(key: str) -> None:
+    now = time.time()
+    hits = _recent_login_failures(key, now)
+    hits.append(now)
+    _login_failures[key] = hits
+    if len(_login_failures) > _LOGIN_STATE_MAX_KEYS:
+        _prune_login_failures(now)
+
+
+def _reset_login_failures(key: str) -> None:
+    _login_failures.pop(key, None)
+
+
 class UserCreate(BaseModel):
     username: str
     password: str
@@ -232,13 +288,21 @@ def register(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
 @router.post("/login", response_model=Token)
 def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    http_request: Request,
     db: Annotated[Session, Depends(get_db)]
 ):
     storage = StorageService(db)
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    throttle_key = _login_key(form_data.username, client_ip)
+    # 先判锁定再验密码：避免把「账号是否存在」通过响应差异暴露给撞库脚本
+    _assert_login_allowed(throttle_key)
+
     user = storage.get_user_by_username(form_data.username)
     if not user or not verify_password(form_data.password, user.password_hash):
+        _record_login_failure(throttle_key)
         raise HTTPException(status_code=401, detail="Incorrect username or password")
 
+    _reset_login_failures(throttle_key)
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(data={"sub": user.username}, expires_delta=access_token_expires)
     return {"access_token": access_token, "token_type": "bearer"}

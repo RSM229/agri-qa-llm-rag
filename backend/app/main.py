@@ -1,6 +1,7 @@
 # Windows 下 sklearn/scipy 的原生扩展先加载会破坏 torch 的 c10.dll。
 # torch 必须在任何 sklearn 导入前完成加载, 因此放在最先 import。
 import os  # noqa: E402
+import logging  # noqa: E402
 
 try:
     import torch  # noqa: F401
@@ -17,17 +18,27 @@ from app.routers import (
 )
 from app.config import settings
 
+logger = logging.getLogger(__name__)
+
 # 创建数据库表
 init_db()
 
 app = FastAPI(title="AI赋农——面向农业病虫害的 RAG 智能问答与辅助诊断平台", version="1.0.0")
 
 # CORS 配置
+# 认证走 Authorization: Bearer（无 Cookie），因此不需要 allow_credentials。
+# 此前是 allow_origins=["*"] + allow_credentials=True：浏览器会回显任意 Origin，
+# 等于对全网开放带凭证的跨域访问。配置成 "*" 时这里自动关掉 credentials 兜底。
+_allow_all_origins = "*" in settings.CORS_ORIGINS
+if _allow_all_origins:
+    logger.warning(
+        "CORS_ORIGINS 含通配符 '*'，已关闭 allow_credentials；生产环境请改为明确的前端来源。"
+    )
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_credentials=not _allow_all_origins,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
