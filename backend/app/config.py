@@ -107,6 +107,8 @@ class Settings(BaseSettings):
     # File upload
     UPLOAD_DIR: str = "uploads"
     MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10MB
+    # 知识库 JSON/JSONL 导入上限（整份文件需一次性解析，故单独放宽）
+    MAX_KNOWLEDGE_IMPORT_SIZE: int = 20 * 1024 * 1024  # 20MB
 
     # WeChat Mini Program
     WX_APPID: str = ""

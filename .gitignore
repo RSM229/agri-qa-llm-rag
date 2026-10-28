@@ -150,3 +150,6 @@ project_plan_assets/
 # 只入库 evaluation/*.py 脚本，reports/ 由 run_all.py 重新生成后按需另存，
 # 不复用历史 JSON，避免误引作废指标。
 evaluation/reports/
+
+# ASR 模型软链的历史残留（软链指向作者本机绝对路径，换机器即失效），非源码
+backend/app/data/

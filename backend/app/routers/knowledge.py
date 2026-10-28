@@ -6,7 +6,7 @@ from app.database import get_db
 from app.routers.auth import get_current_active_user, get_optional_user, require_role
 from app.services.storage_service import StorageService
 from app.services.rag.ingest import KnowledgeImporter
-from app.utils import to_iso
+from app.utils import read_upload_capped, to_iso
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
@@ -275,7 +275,7 @@ async def import_json(
     storage = StorageService(db)
     importer = KnowledgeImporter(db)
 
-    content = await file.read()
+    content = await read_upload_capped(file, settings.MAX_KNOWLEDGE_IMPORT_SIZE, "知识文件")
     try:
         if file.filename.endswith('.jsonl'):
             data = [json.loads(line) for line in content.decode('utf-8').split('\n') if line.strip()]

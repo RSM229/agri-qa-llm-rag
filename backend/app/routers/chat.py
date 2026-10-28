@@ -31,7 +31,7 @@ from app.services.rag import (
 from app.services.rag.ingest import KnowledgeImporter
 from app.services.rag.references import format_references, ReferenceFilter
 from app.services.rag.evidence import evidence_reply, check_dose_answer, DOSE_QUESTION
-from app.utils import to_iso
+from app.utils import read_upload_capped, sniff_image, to_iso
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -522,22 +522,22 @@ async def vision_upload(
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # 读取并编码图片
-    image_bytes = await file.read()
-    if len(image_bytes) > settings.MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File too large. Max size: {settings.MAX_FILE_SIZE} bytes")
+    # 分块读取并校验大小（先限流再校验，避免超大文件先把内存占满）
+    image_bytes = await read_upload_capped(file, settings.MAX_FILE_SIZE, "图片")
     allowed_types = {"image/jpeg", "image/png", "image/webp", "image/gif"}
     if file.content_type and file.content_type not in allowed_types:
         raise HTTPException(status_code=415, detail="仅支持 JPG、PNG、WEBP 或 GIF 图片")
     if not image_bytes:
         raise HTTPException(status_code=400, detail="图片内容为空")
+    # 声明类型可伪造，按文件头复核；扩展名以服务端判定为准
+    hit = sniff_image(image_bytes)
+    if hit is None:
+        raise HTTPException(status_code=415, detail="图片内容不是有效的 JPG/PNG/WEBP/GIF")
     image_base64 = base64.b64encode(image_bytes).decode('utf-8')
 
     # 保存原始图片，保证诊断历史和案例中的图片链接可复用
     import os
-    file_ext = os.path.splitext(file.filename or "image.jpg")[1].lower()
-    if file_ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
-        file_ext = ".jpg"
+    file_ext = hit[0]
     filename = f"{uuid.uuid4()}{file_ext}"
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     saved_path = os.path.join(settings.UPLOAD_DIR, filename)
@@ -583,11 +583,15 @@ async def transcribe_audio(
         if not session or session.user_id != current_user["id"]:
             raise HTTPException(status_code=404, detail="Session not found")
 
-    audio_bytes = await file.read()
+    # 分块读取并限流：一次性 read() 后再判大小，等于先把整段录音读进内存
+    try:
+        audio_bytes = await read_upload_capped(file, settings.MAX_FILE_SIZE, "音频")
+    except HTTPException as exc:
+        if exc.status_code == 413:
+            raise HTTPException(status_code=413, detail="音频文件过大，请缩短录音。") from exc
+        raise
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="音频内容为空，请重新录音。")
-    if len(audio_bytes) > settings.MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="音频文件过大，请缩短录音。")
     if dialect not in ("", "mandarin", "yue", "hakka"):
         raise HTTPException(status_code=400, detail="不支持该语音语言。")
     text = ""
