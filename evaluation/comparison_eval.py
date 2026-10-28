@@ -451,12 +451,21 @@ def evaluate(args, base_url, api_key, model):
     if judge_mode == "llm" and not args.judge_model:
         print(f"[cmp] 注意: 未指定 --judge-model,judge 复用生成模型 {model} 自评,存在同源偏差")
 
-    # 推理型模型(通义 qwen3.7/3.8、deepseek-v4 等)默认先产出 reasoning_content,
+    # 推理型模型(通义 qwen3.7/3.8、智谱 glm-4.5 等)默认先产出 reasoning_content,
     # token 全被思考过程吃掉后 content 返回空串,表现为"模型返回空内容"而中断整轮评测。
-    # enable_thinking=false 让模型直接作答;非通义系服务商会忽略该字段。
-    llm_extra = {"enable_thinking": False} if getattr(args, "disable_thinking", False) else None
-    if llm_extra:
-        print("[cmp] 已关闭模型思考模式(enable_thinking=false)")
+    # 关思考的参数各家不通用,按 base_url 自动选格式:
+    #   智谱 open.bigmodel.cn  → {"thinking": {"type": "disabled"}}
+    #   通义 dashscope/maas    → {"enable_thinking": False}
+    #   其他                   → 通义式(通义系忽略未知字段无害,glm 需显式 thinking)
+    # glm-4-flash / qwen 非思考模型带这些字段也不报错,故可安全统一注入。
+    llm_extra = None
+    if getattr(args, "disable_thinking", False):
+        if "bigmodel" in base_url or "zhipu" in base_url:
+            llm_extra = {"thinking": {"type": "disabled"}}
+            print("[cmp] 已关闭模型思考模式(智谱 thinking.type=disabled)")
+        else:
+            llm_extra = {"enable_thinking": False}
+            print("[cmp] 已关闭模型思考模式(通义 enable_thinking=false)")
 
     stats = {k: {"n": 0, "accurate": 0, "hallucinated": 0,
                  "cited": 0, "cited_valid": 0,
