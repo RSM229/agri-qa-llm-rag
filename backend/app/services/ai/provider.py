@@ -1,6 +1,9 @@
+from contextlib import aclosing
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, AsyncGenerator
 import json
+import logging
+logger = logging.getLogger(__name__)
 
 
 class BaseProvider(ABC):
@@ -92,9 +95,13 @@ class ProviderManager:
         for provider_name in providers_to_try:
             try:
                 provider = self.get(provider_name)
-                return provider.chat(
+                result = provider.chat(
                     messages, system_prompt, temperature, max_tokens, model=model, **kwargs
                 )
+                # B3-7 分层防御：任一 provider 返回空正文即视为失败，触发回退而非误存成功
+                if not result or not result.strip():
+                    raise RuntimeError(f"Provider '{provider_name}' 返回空回答")
+                return result
             except Exception as e:
                 last_error = e
                 continue
@@ -118,26 +125,34 @@ class ProviderManager:
         """
         providers_to_try = preferred_providers or list(self.providers.keys())
 
+        last_error = None
         for provider_name in providers_to_try:
-            provider = None
+            emitted = False
+            completed = False
             try:
                 provider = self.get(provider_name)
-            except Exception as e:
-                yield {"type": "message", "content": f"模型服务未就绪：{e}", "reasoning_content": ""}
-                yield {"type": "done"}
-                return
-
-            try:
-                async for chunk in provider.stream_chat(
+                source = provider.stream_chat(
                     messages, system_prompt, temperature, max_tokens, model=model, **kwargs
-                ):
-                    yield chunk
-                return
+                )
+                async with aclosing(source):
+                    async for chunk in source:
+                        if chunk.get("type") == "error":
+                            raise RuntimeError(chunk.get("content") or "模型服务调用失败")
+                        if chunk.get("type") == "done":
+                            # B3-7 分层防御：收到 done 却未产出任何内容/思考，判定为空回答
+                            if not emitted:
+                                raise RuntimeError("模型返回为空")
+                            completed = True
+                            yield chunk
+                            return
+                        if chunk.get("content") or chunk.get("reasoning_content"):
+                            emitted = True
+                        yield chunk
+                if not completed:
+                    raise RuntimeError("模型回答流未完成")
             except Exception as e:
-                yield {
-                    "type": "message",
-                    "content": f"本地模型调用失败：{e}",
-                    "reasoning_content": "",
-                }
-                yield {"type": "done"}
-                return
+                logger.exception("Streaming provider %s failed", provider_name)
+                last_error = e
+                if emitted:
+                    break
+        yield {"type": "error", "content": "模型服务调用失败，请稍后重试"}

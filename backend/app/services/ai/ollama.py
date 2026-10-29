@@ -121,7 +121,11 @@ class OllamaProvider(BaseProvider):
             resp = client.post(f"{self.base_url}/api/chat", json=payload)
             resp.raise_for_status()
             data = resp.json()
-        return (data.get("message") or {}).get("content", "")
+        content = (data.get("message") or {}).get("content", "")
+        # B3-7 分层防御：模型层直接拒空，不把空正文交给上层误存为成功
+        if not content.strip():
+            raise RuntimeError("本地模型返回空回答")
+        return content
 
     # ---------- 流式 ----------
     async def stream_chat(
@@ -138,6 +142,7 @@ class OllamaProvider(BaseProvider):
             "POST", f"{self.base_url}/api/chat", json=payload
         ) as response:
             response.raise_for_status()
+            emitted = False
             async for line in response.aiter_lines():
                 if not line.strip():
                     continue
@@ -151,11 +156,15 @@ class OllamaProvider(BaseProvider):
                 content = msg.get("content", "")
                 reasoning = msg.get("thinking", "") or ""
                 if content or reasoning:
+                    emitted = True
                     yield {"type": "message", "content": content, "reasoning_content": reasoning}
                 if data.get("done"):
+                    # B3-7 分层防御：收到 done 却从未产出任何内容/思考，判定为空回答
+                    if not emitted:
+                        raise RuntimeError("本地模型返回空回答")
                     yield {"type": "done"}
                     return
-        yield {"type": "done"}
+        raise RuntimeError("本地模型回答流未完成，请重试")
 
     # ---------- 能力探测 ----------
     def list_models(self) -> List[str]:
