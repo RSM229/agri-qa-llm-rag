@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import List, Optional
 
 from app.config import settings
@@ -265,6 +266,13 @@ class LocalASRProvider:
             _logger.warning("音频格式无效，未加载识别模型")
             return ""
 
+        # 时长边界：拒掉过长音频，避免「压缩字节达标、解码后体量巨大」拖垮资源（B6-3）。
+        max_dur = float(getattr(settings, "LOCAL_ASR_MAX_DURATION_SEC", 120.0))
+        dur = _probe_duration(audio_bytes, suffix)
+        if dur is not None and dur > max_dur:
+            _logger.warning("音频时长 %.1fs 超过上限 %.1fs，已拒绝识别", dur, max_dur)
+            return ""
+
         engine = _load_engine(dialect)
         if engine is None:
             return ""
@@ -277,34 +285,8 @@ class LocalASRProvider:
                 tmp.write(audio_bytes)
                 tmp_path = tmp.name
 
-            if dialect == "hakka":
-                result = engine(tmp_path, generate_kwargs={
-                    "language": "zh", "task": "transcribe", "max_new_tokens": 128,
-                })
-            else:
-                # SenseVoice 热词提示: 新版 funasr 的 generate 支持 hotword 参数
-                # (引导解码偏向农业专名)。老版本不支持时捕获 TypeError 后降级重试,
-                # 避免热词增强阻断整个识别链路。
-                try:
-                    result = engine.generate(input=tmp_path, batch_size_s=300,
-                                             language="yue" if dialect == "yue" else "zh",
-                                             use_itn=True, hotword=_hotword_text(dialect))
-                except TypeError:
-                    result = engine.generate(input=tmp_path, batch_size_s=300,
-                                             language="yue" if dialect == "yue" else "zh",
-                                             use_itn=True)
-            if not result:
-                return ""
-            first = result[0] if isinstance(result, list) else result
-            text = _clean_text(first.get("text") or "")
-            # 低置信度拦截: 识别结果不可靠时返回空, 由上层提示用户重说。
-            conf = first.get("confidence")
-            if isinstance(conf, (int, float)) and conf < _ASR_MIN_CONFIDENCE:
-                _logger.warning("ASR 置信度 %.2f 低于阈值 %.2f, 判定为低置信识别",
-                                conf, _ASR_MIN_CONFIDENCE)
-                return ""
-            # 转写后纠错: 农业术语"同音字漂移"修回标准写法（仅本地规则，不引入额外推理）
-            return _apply_corrections(text)
+            deadline = float(getattr(settings, "LOCAL_ASR_MAX_INFERENCE_SEC", 120.0))
+            return _infer_with_deadline(engine, tmp_path, dialect, deadline)
         except Exception as exc:  # 静默失败会让前端只看到"未识别"，排查困难
             _logger.warning("本地 ASR 识别失败(%s): %s", suffix, exc)
             return ""
@@ -317,6 +299,184 @@ class LocalASRProvider:
 
     def is_available(self, dialect: str = "yue") -> bool:
         return _load_engine(dialect) is not None
+
+
+def _probe_duration(audio_bytes: bytes, suffix: str) -> Optional[float]:
+    """尽力探测音频时长（秒）。探测失败返回 None，交由上传大小上限兜底。
+
+    先用标准库 wave 处理 WAV；再尝试 soundfile（若已安装）覆盖 mp3/webm/ogg/m4a/flac 等。
+    """
+    try:
+        if suffix == ".wav":
+            import io
+            import wave
+
+            with wave.open(io.BytesIO(audio_bytes), "rb") as w:
+                frames = w.getnframes()
+                sr = w.getframerate()
+                if sr and frames:
+                    return frames / float(sr)
+        try:
+            import io
+
+            import soundfile as sf
+
+            info = sf.info(io.BytesIO(audio_bytes))
+            return float(info.duration)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
+
+
+def _infer_with_deadline(engine, tmp_path: str, dialect: str, deadline_sec: float) -> str:
+    """在独立线程跑一次推理，超时即判失败并返回空串（B6-4）。
+
+    原生推理（FunASR/SenseVoice）无法从 Python 侧强制中止，这里用守护线程 +
+    期限等待来避免请求无限挂起；超时的原生线程会继续在后台跑完，但不再阻塞本次请求。
+    """
+    holder: dict = {}
+    err: dict = {}
+
+    def _run():
+        try:
+            holder["r"] = _infer(engine, tmp_path, dialect)
+        except Exception as exc:  # 异常透传给主线程记录
+            err["e"] = exc
+
+    t = threading.Thread(target=_run, name="asr-infer", daemon=True)
+    t.start()
+    t.join(deadline_sec)
+    if t.is_alive():
+        _logger.warning("ASR 推理超过 %.0fs 期限，判定超时（原生计算无法强制中止）", deadline_sec)
+        return ""
+    if "e" in err:
+        raise err["e"]
+    return holder.get("r", "")
+
+
+def _infer(engine, tmp_path: str, dialect: str) -> str:
+    """对已落盘的音频文件跑一次推理，返回清洗后的文本。
+
+    recognize（线上）与 _warmup_worker（启动预热）共用本函数：预热必须走和线上
+    **完全同一套**参数（hotword / language / use_itn / TypeError 降级），否则
+    "预热成功"只能证明权重加载了，证明不了真实请求能跑通——热词分支一旦在
+    老版 funasr 上抛 TypeError，问题会留到用户按下语音按钮才暴露。
+    """
+    if dialect == "hakka":
+        result = engine(tmp_path, generate_kwargs={
+            "language": "zh", "task": "transcribe", "max_new_tokens": 128,
+        })
+    else:
+        # SenseVoice 热词提示: 新版 funasr 的 generate 支持 hotword 参数
+        # (引导解码偏向农业专名)。老版本不支持时捕获 TypeError 后降级重试,
+        # 避免热词增强阻断整个识别链路。
+        try:
+            result = engine.generate(input=tmp_path, batch_size_s=300,
+                                     language="yue" if dialect == "yue" else "zh",
+                                     use_itn=True, hotword=_hotword_text(dialect), output_dir=None)
+        except TypeError:
+            result = engine.generate(input=tmp_path, batch_size_s=300,
+                                     language="yue" if dialect == "yue" else "zh",
+                                     use_itn=True, output_dir=None)
+    if not result:
+        return ""
+    first = result[0] if isinstance(result, list) else result
+    text = _clean_text(first.get("text") or "")
+    # 低置信度拦截: 识别结果不可靠时返回空, 由上层提示用户重说。
+    conf = first.get("confidence")
+    if isinstance(conf, (int, float)) and conf < _ASR_MIN_CONFIDENCE:
+        _logger.warning("ASR 置信度 %.2f 低于阈值 %.2f, 判定为低置信识别",
+                        conf, _ASR_MIN_CONFIDENCE)
+        return ""
+    # 转写后纠错: 农业术语"同音字漂移"修回标准写法（仅本地规则，不引入额外推理）
+    return _apply_corrections(text)
+
+
+# ---------------- 启动预热 ----------------
+# _load_engine 是懒加载：粤语 SenseVoice 权重 2.7GB，容器内冷启动实测 141.9s
+# （4 线程 CPU）。不预热的话这段耗时全压到用户第一次语音请求上，前端普遍
+# 60s 就超时，表现和"语音功能坏掉"完全一样。这里在守护线程里提前把权重读进来，
+# 不阻塞服务就绪，也不拖慢 /api/health。
+_warmup = {"state": "idle", "dialect": "", "seconds": None, "error": None}
+_warmup_lock = threading.Lock()
+_warmup_started = False
+
+
+def warmup_status() -> dict:
+    """预热状态：idle / running / ready / unavailable / failed。"""
+    return dict(_warmup)
+
+
+def _probe_audio_bytes(seconds: float = 1.0, sr: int = 16000) -> bytes:
+    """生成一段静音 wav，只用于预热时跑通特征提取与解码全链路。"""
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(sr)
+        f.writeframes(b"\x00\x00" * int(sr * seconds))
+    return buf.getvalue()
+
+
+def _warmup_worker(dialect: str) -> None:
+    t0 = time.time()
+    try:
+        engine = _load_engine(dialect)
+        if engine is None:
+            _warmup.update({
+                "state": "unavailable",
+                "seconds": round(time.time() - t0, 1),
+                "error": "模型未加载（缺 funasr 或模型目录不存在）",
+            })
+            _logger.warning("ASR 预热跳过：%s 模型不可用", dialect)
+            return
+
+        # 只加载权重不够：fbank 后端(kaldi-native-fbank)或解码器缺失时，加载能过、
+        # 推理才炸。这里真跑一次，且复用线上同一条 _infer（含 hotword 与 TypeError
+        # 降级分支），让问题在启动日志里暴露，而不是等用户按下语音按钮。
+        # 输入是静音 wav，返回空文本属正常，只看是否抛异常。
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(_probe_audio_bytes())
+                tmp_path = tmp.name
+            _infer(engine, tmp_path, dialect)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+        elapsed = time.time() - t0
+        _warmup.update({"state": "ready", "seconds": round(elapsed, 1), "error": None})
+        _logger.info("ASR 预热完成（%s），耗时 %.1fs", dialect, elapsed)
+    except Exception as exc:
+        _warmup.update({
+            "state": "failed",
+            "seconds": round(time.time() - t0, 1),
+            "error": str(exc),
+        })
+        _logger.warning("ASR 预热失败（%s）：%s", dialect, exc)
+
+
+def warmup_async(dialect: str = "yue") -> bool:
+    """后台预热指定方言的 ASR 引擎；重复调用只生效一次。返回是否真正启动。"""
+    global _warmup_started
+    with _warmup_lock:
+        if _warmup_started:
+            return False
+        _warmup_started = True
+        _warmup.update({"state": "running", "dialect": dialect, "seconds": None, "error": None})
+    threading.Thread(
+        target=_warmup_worker, args=(dialect,), name="asr-warmup", daemon=True
+    ).start()
+    return True
 
 
 def asr_status() -> dict:
@@ -353,4 +513,5 @@ def asr_status() -> dict:
         "hakka_engine": "faster-whisper-int8" if os.path.isfile(os.path.join(settings.LOCAL_HAKKA_CT2_ROOT, "model.bin")) else "transformers",
         "hakka_ct2_root": settings.LOCAL_HAKKA_CT2_ROOT,
         "cpu_threads": settings.LOCAL_ASR_CPU_THREADS,
+        "warmup": warmup_status(),
     }

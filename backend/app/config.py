@@ -1,14 +1,17 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import List, Optional
+from pydantic import Field, model_validator
+from typing import List, Optional, Literal
 import os
 
 
 class Settings(BaseSettings):
+    APP_ENV: Literal["production", "development"] = "production"
+
     # Database
     USE_MYSQL: bool = True
     MYSQL_HOST: str = "127.0.0.1"
     MYSQL_PORT: int = 3306
-    MYSQL_USER: str = "root"
+    MYSQL_USER: str = "ai_user"
     MYSQL_PASSWORD: str = ""
     MYSQL_DATABASE: str = "ai_assistant"
     # 启动时等待 MySQL 就绪的重试次数与间隔。
@@ -20,7 +23,7 @@ class Settings(BaseSettings):
     MYSQL_CONNECT_RETRY_DELAY: float = 2.0
 
     # Auth
-    SECRET_KEY: str = "your-secret-key-change-in-production"
+    SECRET_KEY: str = ""
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
 
@@ -46,6 +49,9 @@ class Settings(BaseSettings):
     # 对话历史条数上限。CPU 推理下把 100 条历史塞 prompt 会让首字延迟飙到 30s+，
     # 取 8（最近 4 轮问答）即可兼顾多轮上下文与响应速度。
     CHAT_HISTORY_LIMIT: int = 8
+    CHAT_TOTAL_TIMEOUT: float = Field(300, ge=1, le=900)
+    CHAT_USER_MAX_TOKENS: int = Field(2048, ge=1, le=8192)
+    CHAT_ALLOWED_MODELS: str = ""  # 空值允许已配置的默认和大模型；逗号分隔可覆盖
 
     # 本地语音识别（FunASR）模型根目录；留空则取项目根下的 WSYue-ASR
     LOCAL_ASR_ROOT: str = ""
@@ -53,10 +59,23 @@ class Settings(BaseSettings):
     LOCAL_HAKKA_CT2_ROOT: str = "data/asr/hakka-int8"
     LOCAL_ASR_CPU_THREADS: int = 4
     LOCAL_HAKKA_BEAM_SIZE: int = 5
+    # 启动预热本地 ASR：粤语 SenseVoice 权重 2.7GB，实测冷启动 141.9s。
+    # 不预热则首个语音请求要干等两分多钟（前端必然先超时）。预热在后台线程跑，
+    # 不阻塞服务就绪；LOCAL_ASR_WARMUP=0 可关闭（例如做冷启动计时实验时）。
+    LOCAL_ASR_WARMUP: bool = True
+    LOCAL_ASR_WARMUP_DIALECT: str = "yue"
+    # 本地 ASR 输入边界与推理期限：
+    # 时长上限用于拒掉过长音频（压缩字节可能远低于上传上限，但解码后体量巨大）；
+    # 推理期限用于防止原生计算卡死导致请求无限挂起（原生推理无法强制中止，超时即判失败）。
+    LOCAL_ASR_MAX_DURATION_SEC: float = 120.0
+    LOCAL_ASR_MAX_INFERENCE_SEC: float = 120.0
     # 本地语音合成：auto = Windows 用 SAPI(pyttsx3)、Linux 用 espeak-ng
     LOCAL_TTS_ENGINE: str = "auto"
     LOCAL_TTS_VOICE: str = ""                      # 留空用引擎默认中文发音人
     LOCAL_TTS_RATE: int = 160
+    # 本地 TTS 单次合成期限：espeak/SAPI 子进程已有 120s 超时；pyttsx3 走线程 +
+    # 期限等待避免 runAndWait 卡死占用合成锁（B6-4）。
+    LOCAL_TTS_MAX_INFERENCE_SEC: float = 120.0
 
     # ================= 云端 API（默认全部关闭）=================
     # AI Providers
@@ -98,8 +117,9 @@ class Settings(BaseSettings):
     RAG_EMBED_MODEL: str = "BAAI/bge-base-zh-v1.5"
     RAG_RERANK_MODEL: str = "BAAI/bge-reranker-base"
     RAG_MIN_SCORE: float = 0.2
-    RAG_CHUNK_SIZE: int = 480
-    RAG_CHUNK_OVERLAP: int = 60
+    RAG_CHUNK_SIZE: int = Field(480, ge=32)
+    RAG_CHUNK_OVERLAP: int = Field(60, ge=0)
+    RAG_SOURCE_ROOT: str = ""
 
     # Knowledge base
     KNOWLEDGE_BASE_DIR: str = "data/knowledge_base"
@@ -107,14 +127,29 @@ class Settings(BaseSettings):
     # File upload
     UPLOAD_DIR: str = "uploads"
     MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10MB
+    # 每个后端进程的推理并发；流式请求在响应结束前始终占用名额。
+    INFERENCE_MAX_CONCURRENT: int = Field(2, ge=1, le=32)
+    MAX_CHAT_REQUEST_SIZE: int = Field(20 * 1024 * 1024, ge=1024)
+    MAX_IMAGE_PIXELS: int = Field(16_000_000, ge=1)
+    IMAGE_INFERENCE_TIMEOUT: float = Field(120, ge=1, le=600)
+    UPLOAD_MAX_FILES_PER_USER: int = Field(200, ge=1)
+    UPLOAD_MAX_BYTES_PER_USER: int = Field(200 * 1024 * 1024, ge=1)
+    UPLOAD_MAX_PER_MINUTE: int = Field(20, ge=1)
     # 知识库 JSON/JSONL 导入上限（整份文件需一次性解析，故单独放宽）
     MAX_KNOWLEDGE_IMPORT_SIZE: int = 20 * 1024 * 1024  # 20MB
+
+    # 发布审批策略（B7-10）：专家是否拥有独立发布权。
+    # False（默认）：专家提交一律为草稿，必须经管理员审核后才能发布；
+    # True：专家可直接发布。请按产品权限矩阵确认后再开启。
+    EXPERT_CAN_PUBLISH: bool = False
 
     # WeChat Mini Program
     WX_APPID: str = ""
     WX_SECRET: str = ""
 
-    # SMS (留空则为开发模式：验证码打印到日志)
+    # SMS：未配置网关时默认禁用；开发验证码必须显式启用。
+    AUTH_TRUSTED_PROXY_HOSTS: List[str] = []
+    SMS_DEV_MODE: bool = False
     SMS_API_URL: str = ""
     SMS_API_KEY: str = ""
     SMS_SIGN_NAME: str = ""
@@ -130,6 +165,22 @@ class Settings(BaseSettings):
 
     # Multi-turn diagnosis: one initial submission plus one follow-up round.
     DIAGNOSIS_MAX_ROUNDS: int = 2
+
+    @model_validator(mode="after")
+    def validate_credentials(self):
+        if self.RAG_CHUNK_OVERLAP >= self.RAG_CHUNK_SIZE:
+            raise ValueError('RAG_CHUNK_OVERLAP 必须小于 RAG_CHUNK_SIZE')
+        if self.SMS_DEV_MODE and self.APP_ENV != "development":
+            raise ValueError("生产环境禁止 SMS_DEV_MODE")
+        if len(self.SECRET_KEY.strip()) < 32 or self.SECRET_KEY.lower() in {
+            "your-secret-key-change-in-production", "your-super-secret-key-change-in-production", "change-me", "changeme",
+        }:
+            raise ValueError("SECRET_KEY 必须设置为至少 32 字符的独立随机密钥")
+        if self.USE_MYSQL and (not self.MYSQL_PASSWORD.strip() or self.MYSQL_PASSWORD.lower() in {"root123", "password", "changeme", "your_password"}):
+            raise ValueError("MYSQL_PASSWORD 必须显式配置，禁止默认弱口令")
+        if self.USE_MYSQL and self.MYSQL_USER.lower() == "root":
+            raise ValueError("应用必须使用独立 MySQL 业务账号")
+        return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

@@ -1,4 +1,7 @@
 import logging
+import base64
+import hashlib
+import hmac
 import re
 import secrets
 import time
@@ -9,8 +12,12 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 import bcrypt
 import httpx
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
+from app.models.db_models import User, AuthBudget, SmsChallenge, RevokedToken, RegistrationInvitation
+from app.services.auth_state import auth_budget, consume_budgets, reserve_sms, consume_sms, digest, insert_once
 from app.config import settings
 from app.database import get_db
 from app.services.storage_service import StorageService
@@ -22,67 +29,73 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 oauth2_scheme_optional = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
-# ---------- 登录失败频控 ----------
-# 短信侧一直有 60s 间隔 + attempts 上限，密码登录却是无限次尝试，可被离线字典撞库。
-# 这里按「用户名 + 客户端 IP」滑动窗口计数，超限返回 429 并给 Retry-After。
-# 说明：纯内存实现，单进程 uvicorn 下有效；多 worker 部署需换成 Redis。
+# Failed-password state and request budgets are shared across processes.
 _LOGIN_MAX_FAILURES = 5
-_LOGIN_WINDOW_SECONDS = 15 * 60
-_LOGIN_STATE_MAX_KEYS = 2000
-_login_failures: dict = {}
+_LOGIN_WINDOW_SECONDS = 900
 
 
-def _login_key(username: str, client_ip: str) -> str:
-    return f"{(username or '').strip().lower()}|{client_ip}"
+def _client_ip(request):
+    peer = request.client.host if request is not None and request.client else "unknown"
+    if request is None or not settings.AUTH_TRUSTED_PROXY_HOSTS:
+        return peer
+    # Only explicitly trusted proxy peers may supply the single, overwritten IP header.
+    import socket
+    import ipaddress
+    trusted = set()
+    for host in settings.AUTH_TRUSTED_PROXY_HOSTS:
+        try:
+            trusted.update(info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+        except OSError:
+            continue
+    forwarded = request.headers.get('x-forwarded-for', '')
+    if peer in trusted:
+        try:
+            return str(ipaddress.ip_address(forwarded.strip()))
+        except ValueError:
+            pass
+    return peer
 
 
-def _recent_login_failures(key: str, now: float) -> list:
-    """取出窗口内的失败时间戳，顺带清理过期记录。"""
-    hits = [t for t in _login_failures.get(key, ()) if now - t < _LOGIN_WINDOW_SECONDS]
-    if hits:
-        _login_failures[key] = hits
-    else:
-        _login_failures.pop(key, None)
-    return hits
+def _failure_key(username, ip):
+    window = int(time.time() // _LOGIN_WINDOW_SECONDS) * _LOGIN_WINDOW_SECONDS
+    return digest('password-fail:' + username.strip().lower()[:50] + ':' + ip + ':' + str(window))
 
 
-def _prune_login_failures(now: float) -> None:
-    for key in [k for k, stamps in _login_failures.items()
-                if not stamps or now - stamps[-1] > _LOGIN_WINDOW_SECONDS]:
-        _login_failures.pop(key, None)
+def _assert_login_allowed(db, username, ip):
+    row = db.get(AuthBudget, _failure_key(username, ip))
+    if row and row.expires_at > datetime.utcnow() and row.hits >= _LOGIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="登录失败次数过多，请稍后重试", headers={"Retry-After":"900"})
 
 
-def _assert_login_allowed(key: str) -> None:
-    now = time.time()
-    hits = _recent_login_failures(key, now)
-    if len(hits) < _LOGIN_MAX_FAILURES:
-        return
-    wait = max(1, int(_LOGIN_WINDOW_SECONDS - (now - hits[0])) + 1)
-    raise HTTPException(
-        status_code=429,
-        detail=f"登录失败次数过多，请 {wait} 秒后重试",
-        headers={"Retry-After": str(wait)},
-    )
+def _record_login_failure(db, username, ip):
+    consume_budgets(db, [('password-fail:' + username.strip().lower()[:50] + ':' + ip,
+                          _LOGIN_MAX_FAILURES, _LOGIN_WINDOW_SECONDS)])
 
 
-def _record_login_failure(key: str) -> None:
-    now = time.time()
-    hits = _recent_login_failures(key, now)
-    hits.append(now)
-    _login_failures[key] = hits
-    if len(_login_failures) > _LOGIN_STATE_MAX_KEYS:
-        _prune_login_failures(now)
+_MAX_PASSWORD_BYTES = 1024
+_PASSWORD_ROUNDS = 600000
 
 
-def _reset_login_failures(key: str) -> None:
-    _login_failures.pop(key, None)
+def _validate_new_password(value):
+    if len(value) < 8 or len(value.encode('utf-8')) > _MAX_PASSWORD_BYTES:
+        raise ValueError('密码至少8个字符，且UTF-8编码不超过1024字节')
+    return value
 
 
 class UserCreate(BaseModel):
-    username: str
-    password: str
+    invitation_code: str = Field("", max_length=128)
+    username: str = Field(min_length=1, max_length=50)
+    password: str = Field(max_length=1024)
+
+    _password_policy = field_validator('password')(_validate_new_password)
+
+    @field_validator('username')
+    @classmethod
+    def nonblank_username(cls, value):
+        if not value.strip():
+            raise ValueError('用户名不能为空')
+        return value
     email: Optional[EmailStr] = None
-    phone: Optional[str] = None
     role: str = "user"
 
 
@@ -96,6 +109,8 @@ class UserResponse(BaseModel):
     region: Optional[str] = None
     crops: list = []
     phone_verified: bool = False
+    can_use_functions: bool = False
+    login_method: Optional[str] = None
     created_at: datetime
 
 
@@ -104,13 +119,11 @@ class Token(BaseModel):
     token_type: str
 
 
-class TokenData(BaseModel):
-    username: str | None = None
-
-
 class PasswordChange(BaseModel):
     old_password: str
-    new_password: str
+    new_password: str = Field(max_length=1024)
+
+    _password_policy = field_validator('new_password')(_validate_new_password)
 
 
 class SettingsUpdate(BaseModel):
@@ -124,14 +137,14 @@ class UserUpdate(BaseModel):
 
 
 class WxLoginRequest(BaseModel):
-    code: str
-    nickname: Optional[str] = None
-    avatar: Optional[str] = None
+    code: str = Field(min_length=1, max_length=512)
+    nickname: Optional[str] = Field(None, max_length=100)
+    avatar: Optional[str] = Field(None, max_length=500)
 
 
 class WxBindRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=50)
+    password: str = Field(max_length=1024)
 
 
 class WxConfigResponse(BaseModel):
@@ -140,12 +153,35 @@ class WxConfigResponse(BaseModel):
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
+    raw = plain_password.encode('utf-8')
+    if not raw or len(raw) > _MAX_PASSWORD_BYTES:
+        return False
+    try:
+        if hashed_password.startswith('pbkdf2_sha256$'):
+            scheme, rounds, salt, expected = hashed_password.split('$')
+            if int(rounds) != _PASSWORD_ROUNDS:
+                return False
+            actual = hashlib.pbkdf2_hmac('sha256', raw, base64.b64decode(salt, validate=True), int(rounds))
+            return hmac.compare_digest(actual, base64.b64decode(expected, validate=True))
+        # Legacy bcrypt hashes cannot distinguish suffixes after byte 72.
+        if len(raw) > 72 or not hashed_password.startswith(('$2a$', '$2b$', '$2y$')):
+            return False
+        return bcrypt.checkpw(raw, hashed_password.encode('utf-8'))
+    except (ValueError, TypeError):
+        return False
 
 
 def get_password_hash(password: str) -> str:
-    salt = bcrypt.gensalt()
-    return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+    raw = password.encode('utf-8')
+    if not raw or len(raw) > _MAX_PASSWORD_BYTES:
+        raise ValueError('密码编码长度无效')
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac('sha256', raw, salt, _PASSWORD_ROUNDS)
+    return 'pbkdf2_sha256$' + str(_PASSWORD_ROUNDS) + '$' + base64.b64encode(salt).decode() + '$' + base64.b64encode(digest).decode()
+
+
+# Precomputed once; an unknown user still performs a full password verification.
+_DUMMY_PASSWORD_HASH = get_password_hash('non-user-dummy-password-9a7e0b64')
 
 
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
@@ -154,9 +190,29 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
         expire = datetime.utcnow() + expires_delta
     else:
         expire = datetime.utcnow() + timedelta(minutes=15)
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "jti": secrets.token_hex(16)})
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
+
+
+def user_access_token(user, expires_delta, login_method="password"):
+    return create_access_token({"sub": user.id, "ver": user.auth_version or 0,
+                                "kind": "access", "login_method": login_method}, expires_delta)
+
+
+def _user_from_token(token, storage):
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    if storage.db.get(RevokedToken, hashlib.sha256(token.encode()).hexdigest()) is not None:
+        return None
+    # 旧版按用户名签发的令牌不再接受，避免用户名被复用后继承身份。
+    if payload.get("kind") != "access" or not isinstance(payload.get("sub"), str):
+        return None
+    version = payload.get("ver")
+    method = payload.get("login_method")
+    if type(version) is not int or method not in ("password", "wechat", "sms"):
+        return None
+    user = storage.get_user_by_id(payload["sub"])
+    return (user, method) if user and user.auth_version == version else None
 
 
 async def get_current_user(
@@ -169,19 +225,15 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-        token_data = TokenData(username=username)
+        identity = await run_in_threadpool(_user_from_token, token, StorageService(db))
     except JWTError:
         raise credentials_exception
 
-    storage = StorageService(db)
-    user = storage.get_user_by_username(token_data.username)
-    if user is None:
+    if identity is None:
         raise credentials_exception
+    user, login_method = identity
     return {
+        "login_method": login_method,
         "id": user.id,
         "username": user.username,
         "role": user.role,
@@ -191,12 +243,16 @@ async def get_current_user(
         "region": user.region,
         "crops": user.crops or [],
         "phone_verified": bool(user.phone),
+        "can_use_functions": login_method == "password" or bool(user.phone),
     }
 
 
 async def get_current_active_user(
-    current_user: Annotated[dict, Depends(get_current_user)]
+    current_user: Annotated[dict, Depends(get_current_user)],
+    request: Request = None,
 ) -> dict:
+    if request is not None and request.url.path.endswith("/export") and request.scope.get("acquire_inference"):
+        request.scope["acquire_inference"]()
     return current_user
 
 
@@ -208,45 +264,49 @@ async def get_optional_user(
     if not token:
         return None
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        username = payload.get("sub")
-        if not username:
-            return None
+        identity = await run_in_threadpool(_user_from_token, token, StorageService(db))
     except JWTError:
         return None
-    user = StorageService(db).get_user_by_username(username)
-    if user is None:
+    if identity is None:
         return None
+    user, login_method = identity
     return {
+        "login_method": login_method,
         "id": user.id,
         "username": user.username,
         "role": user.role,
         "phone": user.phone,
         "phone_verified": bool(user.phone),
+        "can_use_functions": login_method == "password" or bool(user.phone),
     }
 
 
 async def require_phone_verified(
-    current_user: Annotated[dict, Depends(get_current_active_user)]
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    request: Request = None,
 ) -> dict:
-    """核心功能门槛：必须已完成手机号验证码验证。"""
-    if not current_user.get("phone_verified"):
+    """网页账号密码登录无需手机号；微信/SMS登录保留原手机号策略。"""
+    if current_user.get("login_method") != "password" and not current_user.get("phone_verified"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="请先完成手机号验证后使用此功能",
         )
+    if request is not None and request.scope.get("acquire_inference"):
+        request.scope["acquire_inference"]()
     return current_user
 
 
 def require_role(allowed_roles: list):
-    async def role_checker(current_user: Annotated[dict, Depends(get_current_active_user)]):
+    async def role_checker(current_user: Annotated[dict, Depends(get_current_active_user)], request: Request = None):
         if current_user["role"] not in allowed_roles:
             raise HTTPException(status_code=403, detail="Insufficient permissions")
+        if request is not None and request.scope.get("acquire_inference"):
+            request.scope["acquire_inference"]()
         return current_user
     return role_checker
 
 
-def _to_user_response(user) -> UserResponse:
+def _to_user_response(user, login_method=None) -> UserResponse:
     return UserResponse(
         id=user.id,
         username=user.username,
@@ -258,54 +318,97 @@ def _to_user_response(user) -> UserResponse:
         crops=user.crops or [],
         phone_verified=bool(user.phone),
         created_at=user.created_at,
+        login_method=login_method,
+        can_use_functions=login_method == "password" or bool(user.phone),
     )
+
+
+class InvitationRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=50)
+    email: Optional[EmailStr] = None
+
+    @field_validator('username')
+    @classmethod
+    def nonblank(cls, value):
+        if not value.strip():
+            raise ValueError('用户名不能为空')
+        return value
+
+
+@router.post('/registration-invitations', dependencies=[Depends(require_role(['admin']))])
+def issue_registration_invitation(request: InvitationRequest, db: Annotated[Session, Depends(get_db)],
+                                  http_request: Request = None):
+    auth_budget(db, 'issue-invitation', _client_ip(http_request), request.username)
+    storage = StorageService(db)
+    if storage.get_user_by_username(request.username) or (request.email and storage.get_user_by_email(str(request.email))):
+        raise HTTPException(status_code=409, detail='该注册信息已被使用')
+    code = secrets.token_urlsafe(32)
+    expiry = datetime.utcnow() + timedelta(hours=24)
+    db.add(RegistrationInvitation(digest=digest('registration:' + code), username=request.username,
+        email=str(request.email).casefold() if request.email else None, expires_at=expiry))
+    db.commit()
+    return {'invitation_code':code, 'username':request.username, 'email':request.email, 'expires_at':expiry}
 
 
 @router.post("/register", response_model=UserResponse)
-def register(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
-    storage = StorageService(db)
-    existing_user = storage.get_user_by_username(user.username)
-    if existing_user:
-        raise HTTPException(status_code=400, detail="用户名已被注册")
-    if user.email and storage.get_user_by_email(user.email):
-        raise HTTPException(status_code=400, detail="邮箱已被注册")
-    if user.phone and storage.get_user_by_phone(user.phone):
-        raise HTTPException(status_code=400, detail="手机号已被注册")
-
-    password_hash = get_password_hash(user.password)
-    # 注册接口不可自行指定管理员角色,统一为普通用户
-    new_user = storage.create_user(
-        user.username,
-        password_hash,
-        role="user",
-        email=user.email,
-        phone=user.phone,
-    )
-
-    return _to_user_response(new_user)
+def register(user: UserCreate, db: Annotated[Session, Depends(get_db)], http_request: Request = None):
+    auth_budget(db, 'register', _client_ip(http_request), user.username)
+    # Do equal password work for all valid-shaped requests, before any account lookup.
+    hashed = get_password_hash(user.password)
+    email = str(user.email).casefold() if user.email else None
+    try:
+        invitation = db.query(RegistrationInvitation).filter(
+            RegistrationInvitation.digest == digest('registration:' + user.invitation_code),
+            RegistrationInvitation.username == user.username, RegistrationInvitation.email == email,
+            RegistrationInvitation.expires_at > datetime.utcnow(), RegistrationInvitation.consumed_at.is_(None))
+        if invitation.update({RegistrationInvitation.consumed_at: datetime.utcnow()}, synchronize_session=False) != 1:
+            db.rollback()
+            raise HTTPException(status_code=400, detail='无法完成注册，请核对管理员提供的注册信息与邀请码')
+        import uuid
+        new_user = User(id=str(uuid.uuid4()), username=user.username, password_hash=hashed, email=email, role='user')
+        db.add(new_user)
+        db.flush()
+        response = _to_user_response(new_user)
+        db.commit()
+        return response
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail='无法完成注册，请核对管理员提供的注册信息与邀请码') from exc
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.post("/login", response_model=Token)
-def login(
-    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
-    http_request: Request,
-    db: Annotated[Session, Depends(get_db)]
-):
-    storage = StorageService(db)
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    throttle_key = _login_key(form_data.username, client_ip)
-    # 先判锁定再验密码：避免把「账号是否存在」通过响应差异暴露给撞库脚本
-    _assert_login_allowed(throttle_key)
-
-    user = storage.get_user_by_username(form_data.username)
-    if not user or not verify_password(form_data.password, user.password_hash):
-        _record_login_failure(throttle_key)
+def login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], http_request: Request,
+          db: Annotated[Session, Depends(get_db)]):
+    ip = _client_ip(http_request)
+    auth_budget(db, 'login', ip, form_data.username)
+    _assert_login_allowed(db, form_data.username, ip)
+    # Serialize credential verification/signing with password changes and admin resets.
+    user = db.query(User).filter(User.username == form_data.username).populate_existing().with_for_update().first()
+    valid = verify_password(form_data.password, user.password_hash if user else _DUMMY_PASSWORD_HASH)
+    if not user or not valid:
+        _record_login_failure(db, form_data.username, ip)
         raise HTTPException(status_code=401, detail="Incorrect username or password")
+    if user.password_hash.startswith(('$2a$', '$2b$', '$2y$')):
+        user.password_hash = get_password_hash(form_data.password)
+    db.query(AuthBudget).filter(AuthBudget.key == _failure_key(form_data.username, ip)).delete(synchronize_session=False)
+    token = user_access_token(user, timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    db.commit()
+    return {"access_token": token, "token_type": "bearer"}
 
-    _reset_login_failures(throttle_key)
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(data={"sub": user.username}, expires_delta=access_token_expires)
-    return {"access_token": access_token, "token_type": "bearer"}
+
+@router.post("/logout")
+def logout(token: Annotated[str, Depends(oauth2_scheme)],
+           current_user: Annotated[dict, Depends(get_current_active_user)],
+           db: Annotated[Session, Depends(get_db)]):
+    payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    insert_once(db, RevokedToken, {'digest': hashlib.sha256(token.encode()).hexdigest(),
+        'expires_at': datetime.utcfromtimestamp(payload['exp'])})
+    db.query(RevokedToken).filter(RevokedToken.expires_at < datetime.utcnow()).delete(synchronize_session=False)
+    db.commit()
+    return {"success": True}
 
 
 @router.get("/wx-config", response_model=WxConfigResponse)
@@ -314,21 +417,16 @@ def wx_config():
 
 
 # ---------- 手机号验证码 ----------
-# 验证码存储：手机号 -> {code, expires_at, attempts, last_sent_at}
-_sms_codes: dict = {}
 _PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
-_CODE_TTL_SECONDS = 5 * 60
-_SEND_INTERVAL_SECONDS = 60
-_MAX_ATTEMPTS = 5
 
 
 class SendCodeRequest(BaseModel):
-    phone: str
+    phone: str = Field(max_length=20)
 
 
 class VerifyCodeRequest(BaseModel):
-    phone: str
-    code: str
+    phone: str = Field(max_length=20)
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 def _validate_phone(phone: str) -> None:
@@ -341,7 +439,7 @@ def _gen_code() -> str:
 
 
 async def _send_sms(phone: str, code: str) -> bool:
-    """发送短信验证码。未配置 SMS 网关时为开发模式：仅记录日志。"""
+    """发送网关短信；本机开发模式需由调用方额外验证，不记录明文验证码。"""
     if settings.SMS_API_URL and settings.SMS_API_KEY:
         try:
             async with httpx.AsyncClient(timeout=10) as client:
@@ -352,192 +450,158 @@ async def _send_sms(phone: str, code: str) -> bool:
                 )
                 ok = resp.status_code < 300
                 if not ok:
-                    logger.error("SMS gateway error: %s %s", resp.status_code, resp.text[:200])
+                    logger.error("SMS gateway error: status=%s", resp.status_code)
                 return ok
-        except Exception as exc:  # noqa: BLE001
-            logger.error("SMS gateway exception: %s", exc)
+        except Exception:  # noqa: BLE001
+            logger.error("SMS gateway request failed")
             return False
-    # 开发模式（未配置短信网关）：仅记录到日志，便于本地联调。
-    # 注意：验证码属敏感信息，只走 logger，不再额外 print 到标准输出。
-    logger.info("[DEV SMS] phone=%s code=%s", phone, code)
+    # Development code is returned only to an explicitly enabled loopback caller.
+    if settings.APP_ENV != "development" or not settings.SMS_DEV_MODE:
+        return False
+    logger.info("Development SMS generated (code omitted)")
     return True
 
 
 @router.post("/send-code")
-async def send_sms_code(request: SendCodeRequest, http_request: Request):
+async def send_sms_code(request: SendCodeRequest, http_request: Request,
+                        db: Annotated[Session, Depends(get_db)]):
     _validate_phone(request.phone)
-    phone = request.phone
-    now = time.time()
-
-    record = _sms_codes.get(phone)
-    if record and now - record["last_sent_at"] < _SEND_INTERVAL_SECONDS:
-        wait = int(_SEND_INTERVAL_SECONDS - (now - record["last_sent_at"]))
-        raise HTTPException(status_code=429, detail=f"验证码发送过于频繁，请 {wait} 秒后重试")
-
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    ip_count = _sms_codes.setdefault("__rate__", {})
-    key = f"{client_ip}:{today}"
-    if ip_count.get(key, 0) >= 10:
-        raise HTTPException(status_code=429, detail="今日发送次数已达上限")
-    ip_count[key] = ip_count.get(key, 0) + 1
-
-    code = _gen_code() if (settings.SMS_API_URL and settings.SMS_API_KEY) else "123456"
-    _sms_codes[phone] = {
-        "code": code,
-        "expires_at": now + _CODE_TTL_SECONDS,
-        "attempts": 0,
-        "last_sent_at": now,
-    }
-
-    sent = await _send_sms(phone, code)
+    gateway = bool(settings.SMS_API_URL and settings.SMS_API_KEY)
+    import ipaddress
+    try:
+        local = ipaddress.ip_address(_client_ip(http_request)).is_loopback
+    except ValueError:
+        local = False
+    dev = settings.APP_ENV == 'development' and settings.SMS_DEV_MODE and local
+    if settings.SMS_DEV_MODE and settings.APP_ENV != 'development':
+        raise HTTPException(status_code=503, detail="生产环境禁止开发短信")
+    if not gateway and not dev:
+        raise HTTPException(status_code=503, detail="短信服务未配置，暂不可使用验证码登录或绑定")
+    await run_in_threadpool(auth_budget, db, 'send-code', _client_ip(http_request), request.phone)
+    await run_in_threadpool(consume_budgets, db, [('sms-day-ip:' + _client_ip(http_request), 10, 86400)])
+    code = _gen_code()
+    key, delivery = await run_in_threadpool(reserve_sms, db, request.phone, code)
+    sent = await _send_sms(request.phone, code)
     if not sent:
-        _sms_codes.pop(phone, None)
+        db.query(SmsChallenge).filter(SmsChallenge.key == key,
+            SmsChallenge.delivery_token == delivery).delete(synchronize_session=False)
+        db.commit()
         raise HTTPException(status_code=502, detail="验证码发送失败，请稍后重试")
-
-    return {
-        "success": True,
-        "message": "验证码已发送",
-        "dev_code": code if not (settings.SMS_API_URL and settings.SMS_API_KEY) else None,
-    }
+    return {"success": True, "message": "验证码已发送", **({'dev_code': code} if dev and not gateway else {})}
 
 
 @router.post("/verify-code")
-def verify_sms_code(
-    request: VerifyCodeRequest,
-    db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[Optional[dict], Depends(get_optional_user)] = None,
-):
+def verify_sms_code(request: VerifyCodeRequest, db: Annotated[Session, Depends(get_db)],
+                    current_user: Annotated[Optional[dict], Depends(get_optional_user)] = None,
+                    http_request: Request = None):
     _validate_phone(request.phone)
-    phone = request.phone
-    now = time.time()
-
-    record = _sms_codes.get(phone)
-    if not record or now > record["expires_at"]:
-        raise HTTPException(status_code=400, detail="验证码已过期，请重新获取")
-    if record["attempts"] >= _MAX_ATTEMPTS:
-        _sms_codes.pop(phone, None)
-        raise HTTPException(status_code=400, detail="验证码错误次数过多，请重新获取")
-    if request.code != record["code"]:
-        record["attempts"] += 1
-        raise HTTPException(status_code=400, detail="验证码错误")
-
-    # 验证通过：绑定手机号
-    storage = StorageService(db)
-    user = storage.get_user_by_phone(phone)
-
-    if current_user:
-        # 已登录用户（如微信登录）：把手机号绑定到当前账号，保留现有会话
-        user = storage.get_user_by_id(current_user["id"])
-        if user.phone and user.phone != phone:
-            raise HTTPException(status_code=409, detail="当前账号已绑定其他手机号")
-        if storage.get_user_by_phone(phone) and storage.get_user_by_phone(phone).id != user.id:
-            raise HTTPException(status_code=409, detail="该手机号已绑定其他账号")
-        user.phone = phone
+    auth_budget(db, 'verify-code', _client_ip(http_request), request.phone)
+    consume_sms(db, request.phone, request.code)
+    try:
+        storage = StorageService(db)
+        user = storage.get_user_by_phone(request.phone)
+        if current_user:
+            user = db.query(User).filter(User.id == current_user['id']).with_for_update().first()
+            if not user:
+                raise HTTPException(status_code=401, detail="账号不存在")
+            if user.phone and user.phone != request.phone:
+                raise HTTPException(status_code=409, detail="当前账号已绑定其他手机号")
+            owner = storage.get_user_by_phone(request.phone)
+            if owner and owner.id != user.id:
+                raise HTTPException(status_code=409, detail="该手机号已绑定其他账号")
+            user.phone = request.phone
+        elif not user:
+            import uuid
+            user = User(id=str(uuid.uuid4()), username='phone_' + secrets.token_hex(8),
+                        password_hash=get_password_hash(secrets.token_urlsafe(24)), role='user', phone=request.phone)
+            db.add(user)
+        db.flush()
+        response = {'access_token': user_access_token(user, timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES), login_method='sms'),
+                    'token_type':'bearer', 'user':_to_user_response(user, 'sms')}
         db.commit()
-        db.refresh(user)
-    else:
-        # 未登录：按手机号查找或创建账号
-        if user and not user.wechat_openid:
-            raise HTTPException(status_code=409, detail="该手机号已绑定其他账号")
-        if not user:
-            username = f"phone_{phone[-8:]}"
-            if storage.get_user_by_username(username):
-                username = f"phone_{secrets.token_hex(4)}"
-            user = storage.create_user(
-                username=username,
-                password_hash=get_password_hash(secrets.token_urlsafe(16)),
-                role="user",
-                phone=phone,
-            )
+        return response
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="手机号绑定状态已变化，请重试") from exc
+    except Exception:
+        db.rollback()
+        raise
 
-    _sms_codes.pop(phone, None)
 
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(
-        data={"sub": user.username}, expires_delta=access_token_expires
-    )
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "user": _to_user_response(user),
-    }
+def _finish_wx_login(db, openid, password_hash, avatar):
+    """Runs entirely in a worker thread; user and openid are one atomic insert."""
+    import uuid
+    user = db.query(User).filter(User.wechat_openid == openid).first()
+    created = False
+    if user is None:
+        user = User(id=str(uuid.uuid4()), username='wx_' + secrets.token_hex(8),
+                    password_hash=password_hash, role='user', wechat_openid=openid, avatar=avatar)
+        db.add(user)
+        try:
+            db.commit()
+            created = True
+        except IntegrityError:
+            db.rollback()
+            user = db.query(User).filter(User.wechat_openid == openid).first()
+            if user is None:
+                raise HTTPException(status_code=409, detail='微信账号创建冲突，请重试')
+    db.refresh(user)
+    return {'access_token': user_access_token(user, timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES), 'wechat'),
+            'token_type':'bearer', 'is_new_user':created, 'user':_to_user_response(user, 'wechat')}
 
 
 @router.post("/wx-login")
-async def wx_login(request: WxLoginRequest, db: Annotated[Session, Depends(get_db)]):
-    """微信小程序登录：code2session 换取 openid，查找或创建用户。"""
+async def wx_login(request: WxLoginRequest, db: Annotated[Session, Depends(get_db)], http_request: Request = None):
+    await run_in_threadpool(auth_budget, db, 'wx-login', _client_ip(http_request))
     if not settings.WX_APPID or not settings.WX_SECRET:
-        raise HTTPException(status_code=500, detail="微信登录未配置")
-
+        raise HTTPException(status_code=503, detail="微信登录未配置")
     async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(
-            "https://api.weixin.qq.com/sns/jscode2session",
-            params={
-                "appid": settings.WX_APPID,
-                "secret": settings.WX_SECRET,
-                "js_code": request.code,
-                "grant_type": "authorization_code",
-            },
-        )
+        resp = await client.get('https://api.weixin.qq.com/sns/jscode2session', params={
+            'appid':settings.WX_APPID, 'secret':settings.WX_SECRET, 'js_code':request.code, 'grant_type':'authorization_code'})
+        resp.raise_for_status()
         data = resp.json()
-
-    if "openid" not in data:
-        detail = data.get("errmsg", "微信登录失败")
-        raise HTTPException(status_code=401, detail=f"微信登录失败: {detail}")
-
-    openid = data["openid"]
-    session_key = data.get("session_key", "")
-
-    storage = StorageService(db)
-    user = storage.get_user_by_wechat_openid(openid)
-    if not user:
-        # 首次登录：创建用户
-        import uuid
-        import secrets
-        username = f"wx_{secrets.token_hex(8)}"
-        random_password = secrets.token_urlsafe(16)
-        password_hash = get_password_hash(random_password)
-        user = storage.create_user(
-            username=username,
-            password_hash=password_hash,
-            role="user",
-        )
-        user.wechat_openid = openid
-        if request.nickname:
-            user.email = f"{username}@wechat.local"
-        if request.avatar:
-            user.avatar = request.avatar
-        db.commit()
-        db.refresh(user)
-
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(data={"sub": user.username}, expires_delta=access_token_expires)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "is_new_user": user.wechat_openid == openid and (datetime.utcnow() - user.created_at).total_seconds() < 60,
-        "user": _to_user_response(user),
-    }
+    if not isinstance(data.get('openid'), str) or not data['openid']:
+        raise HTTPException(status_code=401, detail='微信登录失败')
+    # Hashing and all synchronous DB operations run outside the event loop.
+    hashed = await run_in_threadpool(get_password_hash, secrets.token_urlsafe(24))
+    return await run_in_threadpool(_finish_wx_login, db, data['openid'], hashed, request.avatar)
 
 
 @router.post("/wx-bind", response_model=UserResponse)
 def wx_bind_account(
     request: WxBindRequest,
     current_user: Annotated[dict, Depends(get_current_active_user)],
-    db: Annotated[Session, Depends(get_db)]
+    db: Annotated[Session, Depends(get_db)],
+    http_request: Request = None,
 ):
-    """将当前微信用户与已有账户绑定。"""
+    """验证发起方微信身份后，共用密码登录频控校验目标密码。"""
     storage = StorageService(db)
+    current = storage.get_user_by_id(current_user['id'])
+    if not current or not current.wechat_openid:
+        raise HTTPException(status_code=403, detail="当前账号没有可绑定的微信身份")
+    client_ip = http_request.client.host if http_request and http_request.client else 'unknown'
+    auth_budget(db, 'wx-bind', client_ip, request.username)
+    _assert_login_allowed(db, request.username, client_ip)
     target = storage.get_user_by_username(request.username)
-    if not target or not verify_password(request.password, target.password_hash):
+    if not verify_password(request.password, target.password_hash if target else _DUMMY_PASSWORD_HASH) or not target:
+        _record_login_failure(db, request.username, client_ip)
         raise HTTPException(status_code=401, detail="账号或密码错误")
-    current = storage.get_user_by_id(current_user["id"])
-    if not current:
-        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if current.id == target.id:
+        return _to_user_response(target)
+    if target.wechat_openid and target.wechat_openid != current.wechat_openid:
+        raise HTTPException(status_code=409, detail="目标账号已关联微信")
     # 将微信 openid 转移给目标用户
-    target.wechat_openid = current.wechat_openid
-    db.commit()
+    openid = current.wechat_openid
+    try:
+        current.wechat_openid = None
+        db.query(User).filter(User.id == current.id).update({User.auth_version: User.auth_version + 1}, synchronize_session=False)
+        db.flush()  # 先释放唯一值，两个更新仍处于同一事务。
+        target.wechat_openid = openid
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="微信身份关联冲突，请重新登录后再试") from exc
     db.refresh(target)
     return _to_user_response(target)
 
@@ -546,7 +610,7 @@ def wx_bind_account(
 def read_users_me(current_user: Annotated[dict, Depends(get_current_active_user)], db: Annotated[Session, Depends(get_db)]):
     storage = StorageService(db)
     user = storage.get_user_by_id(current_user["id"])
-    return _to_user_response(user)
+    return _to_user_response(user, current_user.get("login_method"))
 
 
 @router.put("/me", response_model=UserResponse)
@@ -557,17 +621,18 @@ def update_profile(
 ):
     storage = StorageService(db)
     user = storage.update_user(current_user["id"], **update.model_dump(exclude_unset=True))
-    return _to_user_response(user)
+    return _to_user_response(user, current_user.get("login_method"))
 
 
 @router.put("/password")
 def change_password(
     request: PasswordChange,
     current_user: Annotated[dict, Depends(get_current_active_user)],
-    db: Annotated[Session, Depends(get_db)]
+    db: Annotated[Session, Depends(get_db)],
+    http_request: Request = None,
 ):
-    storage = StorageService(db)
-    user = storage.get_user_by_id(current_user["id"])
+    auth_budget(db, 'change-password', _client_ip(http_request), current_user["id"])
+    user = db.query(User).filter(User.id == current_user["id"]).populate_existing().with_for_update().first()
     if not user or not verify_password(request.old_password, user.password_hash):
         raise HTTPException(status_code=400, detail="原密码错误")
 
@@ -575,6 +640,7 @@ def change_password(
         raise HTTPException(status_code=400, detail="新密码长度至少6位")
 
     user.password_hash = get_password_hash(request.new_password)
+    db.query(User).filter(User.id == user.id).update({User.auth_version: User.auth_version + 1}, synchronize_session=False)
     db.commit()
     return {"success": True, "message": "密码修改成功"}
 
@@ -606,13 +672,19 @@ class RoleUpdate(BaseModel):
 
 
 class ResetPassword(BaseModel):
-    new_password: str
+    new_password: str = Field(max_length=1024)
+
+    _password_policy = field_validator('new_password')(_validate_new_password)
 
 
 @router.delete("/delete/{username}", dependencies=[Depends(require_role(["admin"]))])
 def delete_user(username: str, db: Annotated[Session, Depends(get_db)]):
     storage = StorageService(db)
-    success = storage.delete_user(username)
+    try:
+        success = storage.delete_user(username)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="账号仍有关联业务记录，请先处理关联记录或联系管理员") from exc
     if success:
         return {"message": f"User {username} deleted successfully"}
     else:
@@ -655,12 +727,18 @@ def update_user_role(
 def reset_user_password(
     user_id: str,
     request: ResetPassword,
-    db: Annotated[Session, Depends(get_db)]
+    db: Annotated[Session, Depends(get_db)],
+    http_request: Request = None,
 ):
+    auth_budget(db, 'reset-password', _client_ip(http_request), user_id)
     if len(request.new_password) < 6:
         raise HTTPException(status_code=400, detail="新密码长度至少6位")
     storage = StorageService(db)
-    user = storage.update_user(user_id, password_hash=get_password_hash(request.new_password))
+    user = storage.get_user_by_id(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    db.query(User).filter(User.id == user_id).update({User.password_hash: get_password_hash(request.new_password),
+        User.auth_version: User.auth_version + 1}, synchronize_session=False)
+    db.commit()
+    db.expire_all()
     return {"success": True, "message": "密码已重置"}

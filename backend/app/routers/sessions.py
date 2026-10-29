@@ -1,6 +1,6 @@
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.routers.auth import get_current_active_user, require_phone_verified
@@ -11,13 +11,13 @@ router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
 
 class SessionCreate(BaseModel):
-    title: str = "新会话"
-    session_type: str = "chat"  # chat, diagnosis, image
+    title: str = Field("新会话", min_length=1, max_length=200)
+    session_type: Literal["chat", "diagnosis", "image"] = "chat"
 
 
 class SessionUpdate(BaseModel):
-    title: Optional[str] = None
-    status: Optional[str] = None
+    title: Optional[str] = Field(None, min_length=1, max_length=200)
+    status: Optional[Literal["active", "completed", "archived"]] = None
 
 
 class SessionResponse(BaseModel):
@@ -31,6 +31,7 @@ class SessionResponse(BaseModel):
 
 class MessageResponse(BaseModel):
     id: str
+    sequence: Optional[int] = None
     role: str
     content: str
     reasoning_content: Optional[str] = None
@@ -41,7 +42,14 @@ class MessageResponse(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: str = "markdown"  # markdown, json, txt
+    format: Literal["markdown", "json", "txt"] = "markdown"
+
+
+class MessageCreate(BaseModel):
+    role: Literal["user"] = "user"
+    content: str = Field(min_length=1, max_length=6000)
+    # 图片、来源、推理过程与assistant/system消息只能由服务端生成。
+    model_config = {"extra": "forbid"}
 
 
 @router.post("", response_model=SessionResponse)
@@ -81,7 +89,7 @@ def list_sessions(
         status=s.status,
         created_at=to_iso(s.created_at),
         updated_at=to_iso(s.updated_at)
-    ) for s in sessions[skip:skip+limit]]
+    ) for s in sessions]
 
 
 @router.get("/{session_id}", response_model=SessionResponse)
@@ -117,9 +125,11 @@ def update_session(
         raise HTTPException(status_code=404, detail="Session not found")
 
     if update.title is not None:
-        session = storage.update_session_title(session_id, update.title)
+        session.title = update.title
     if update.status is not None:
-        session = storage.update_session_status(session_id, update.status)
+        session.status = update.status
+    db.commit()
+    db.refresh(session)
 
     return SessionResponse(
         id=session.id,
@@ -168,17 +178,19 @@ def get_messages(
     session_id: str,
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
-    limit: int = Query(0, ge=0, le=500)
+    limit: int = Query(500, ge=1, le=500),
+    before_sequence: Optional[int] = Query(None, ge=1),
 ):
-    """limit=0 表示返回全部消息（本人数据，向后兼容前端取完整上下文）。"""
+    """读取最近的消息，限制单次读取规模。"""
     storage = StorageService(db)
     session = storage.get_session(session_id)
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    messages = storage.get_messages(session_id, limit=limit)
+    messages = storage.get_messages(session_id, limit=limit, before_sequence=before_sequence)
     return [MessageResponse(
         id=m.id,
+        sequence=m.sequence,
         role=m.role,
         content=m.content,
         reasoning_content=m.reasoning_content,
@@ -201,7 +213,9 @@ def export_session(
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    messages = storage.get_messages(session_id)
+    messages = storage.get_messages(session_id, limit=2001)
+    if len(messages) > 2000:
+        raise HTTPException(status_code=413, detail="会话过大，请分段导出")
 
     if request.format == "markdown":
         lines = [f"# {session.title}\n"]
@@ -251,7 +265,7 @@ def export_session(
 @router.post("/{session_id}/messages")
 def add_message(
     session_id: str,
-    message: MessageResponse,
+    message: MessageCreate,
     current_user: Annotated[dict, Depends(require_phone_verified)],
     db: Annotated[Session, Depends(get_db)]
 ):
@@ -264,10 +278,6 @@ def add_message(
         session_id=session_id,
         role=message.role,
         content=message.content,
-        reasoning_content=message.reasoning_content,
-        message_type=message.message_type,
-        images=message.images,
-        metadata=message.metadata
     )
     return MessageResponse(
         id=msg.id,

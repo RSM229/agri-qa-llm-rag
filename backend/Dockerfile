@@ -101,7 +101,11 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
 COPY . .
 
 # 创建必要目录
-RUN mkdir -p /app/data/vector_store /app/data/knowledge_base /app/uploads
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /app/data/vector_store /app/data/knowledge_base /app/uploads \
+    && chown -R app:app /app/data /app/uploads /home/app
+ENV HOME=/home/app
+USER 10001:10001
 
 # 暴露端口
 EXPOSE 8000

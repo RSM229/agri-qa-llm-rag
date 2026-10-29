@@ -1,6 +1,6 @@
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.routers.auth import get_current_active_user, require_role
@@ -10,19 +10,28 @@ from app.utils import to_iso
 router = APIRouter(prefix="/api/feedback", tags=["feedback"])
 
 FEEDBACK_CATEGORIES = {"accuracy", "completeness", "relevance", "helpfulness", "judgement_error", "outdated"}
+FEEDBACK_STATUSES = {"submitted", "reviewing", "resolved"}
+# B7-6：明确状态转换矩阵，禁止绕过审批链的非法跳转。
+_ALLOWED_TRANSITIONS = {
+    "submitted": {"reviewing", "resolved"},
+    "reviewing": {"submitted", "resolved"},
+    "resolved": {"reviewing"},
+}
 
 
 class FeedbackCreate(BaseModel):
-    message_id: Optional[str] = None
-    session_id: Optional[str] = None
-    rating: int  # 1-5
-    category: str = "helpfulness"
-    comment: Optional[str] = ""
+    message_id: Optional[str] = Field(default=None, max_length=36)
+    session_id: Optional[str] = Field(default=None, max_length=36)
+    rating: int  # 1-5，在路由内校验
+    category: str = Field(default="helpfulness", max_length=50)
+    comment: Optional[str] = Field(default="", max_length=2000)
 
 
 class FeedbackUpdate(BaseModel):
-    status: str
-    reply: Optional[str] = ""
+    status: Optional[str] = None
+    reply: Optional[str] = Field(default="", max_length=5000)
+    # B7-6：可选乐观锁，携带旧版本号时若已被他人处理则返回 409。
+    expected_version: Optional[int] = Field(default=None, ge=1)
 
 
 def _to_response(feedback) -> dict:
@@ -53,6 +62,20 @@ def create_feedback(
         request.category = "helpfulness"
 
     storage = StorageService(db)
+    # B7-9：先按授权范围解析消息/会话，任何不存在或不属于当前用户的情况都返回
+    # 同一条错误，避免通过错误差异探测 message_id 是否存在。
+    association_error = HTTPException(status_code=404, detail="反馈关联的消息或会话不存在")
+    if request.message_id:
+        message = storage.get_message(request.message_id)
+        session = storage.get_session(message.session_id) if message else None
+        if (not message or not session or session.user_id != current_user["id"]
+                or (request.session_id and request.session_id != message.session_id)):
+            raise association_error
+        request.session_id = message.session_id
+    elif request.session_id:
+        session = storage.get_session(request.session_id)
+        if not session or session.user_id != current_user["id"]:
+            raise association_error
     feedback = storage.create_feedback(
         message_id=request.message_id,
         session_id=request.session_id,
@@ -68,10 +91,13 @@ def create_feedback(
 def list_my_feedback(
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
 ):
     storage = StorageService(db)
-    items = storage.get_feedback_list()
-    return [_to_response(f) for f in items if f.user_id == current_user["id"]]
+    # B7-4：数据库层按用户过滤 + 分页，不再全表加载后用 Python 过滤。
+    items = storage.get_feedback_list(user_id=current_user["id"], skip=skip, limit=limit)
+    return [_to_response(f) for f in items]
 
 
 @router.get("", response_model=List[dict], dependencies=[Depends(require_role(["expert", "admin"]))])

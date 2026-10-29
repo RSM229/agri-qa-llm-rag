@@ -1,41 +1,59 @@
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 from app.database import get_db
+from app.config import settings
+from starlette.concurrency import run_in_threadpool
 from app.routers.auth import get_current_active_user, get_optional_user, require_role
 from app.services.storage_service import StorageService
-from app.services.rag.ingest import KnowledgeImporter
-from app.utils import read_upload_capped, to_iso
+from app.services.rag.ingest import KnowledgeImporter, import_directory
+from app.models.db_models import Knowledge
+from app.utils import read_upload_capped, to_iso, validate_source_url
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
 
 class KnowledgeCreate(BaseModel):
-    title: str
-    content: str
-    category: str
-    crop: str = ""
-    pest_disease: str = ""
-    source: str = ""
-    source_url: str = ""
-    author: str = ""
-    status: str = "draft"
+    title: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=1, max_length=50000)
+    category: str = Field(..., min_length=1, max_length=50)
+    crop: str = Field(default="", max_length=100)
+    pest_disease: str = Field(default="", max_length=100)
+    source: str = Field(default="", max_length=200)
+    source_url: str = Field(default="", max_length=500)
+    author: str = Field(default="", max_length=100)
+    status: Literal['draft', 'published', 'archived'] = "draft"
+
+    @field_validator("source_url")
+    @classmethod
+    def _check_source_url(cls, v: str) -> str:
+        return validate_source_url(v)
 
 
 class KnowledgeUpdate(BaseModel):
-    title: Optional[str] = None
-    content: Optional[str] = None
-    category: Optional[str] = None
-    crop: Optional[str] = None
-    pest_disease: Optional[str] = None
-    source: Optional[str] = None
-    source_url: Optional[str] = None
-    author: Optional[str] = None
-    status: Optional[str] = None
+    expected_version: int = Field(..., ge=1)
+    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    content: Optional[str] = Field(default=None, min_length=1, max_length=50000)
+    category: Optional[str] = Field(default=None, min_length=1, max_length=50)
+    crop: Optional[str] = Field(default=None, max_length=100)
+    pest_disease: Optional[str] = Field(default=None, max_length=100)
+    source: Optional[str] = Field(default=None, max_length=200)
+    source_url: Optional[str] = Field(default=None, max_length=500)
+    author: Optional[str] = Field(default=None, max_length=100)
+    status: Optional[Literal['draft', 'published', 'archived']] = None
+
+    @field_validator("source_url")
+    @classmethod
+    def _check_source_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return validate_source_url(v)
 
 
 class KnowledgeResponse(BaseModel):
+    index_status: str = 'manual_publish'
     id: str
     title: str
     content: str
@@ -68,6 +86,10 @@ def create_knowledge(
     db: Annotated[Session, Depends(get_db)]
 ):
     storage = StorageService(db)
+    # B7-10：发布审批策略。专家无独立发布权时，提交一律降级为草稿，必须经管理员审核。
+    status = knowledge.status
+    if current_user["role"] == "expert" and not settings.EXPERT_CAN_PUBLISH and status == "published":
+        status = "draft"
     new_knowledge = storage.create_knowledge(
         title=knowledge.title,
         content=knowledge.content,
@@ -77,7 +99,7 @@ def create_knowledge(
         source=knowledge.source,
         source_url=knowledge.source_url,
         author=knowledge.author,
-        status=knowledge.status,
+        status=status,
         created_by=current_user["id"]
     )
     return _to_response(new_knowledge)
@@ -148,8 +170,14 @@ def get_knowledge(
     # 增加浏览计数
     if (not current_user or current_user["role"] == "user") and knowledge.status != "published":
         raise HTTPException(status_code=404, detail="Knowledge not found")
-    knowledge.view_count += 1
+    # B7-7：原子递增浏览计数，避免读改写并发丢计数。
+    db.execute(
+        sa_update(Knowledge)
+        .where(Knowledge.id == knowledge_id)
+        .values(view_count=Knowledge.view_count + 1)
+    )
     db.commit()
+    knowledge = storage.get_knowledge(knowledge_id)
 
     return _to_response(knowledge)
 
@@ -160,13 +188,15 @@ def list_knowledge_versions(
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
-    """查看知识条目的历史版本；普通用户只能查看已发布条目。"""
+    """历史版本仅供条目所有者和管理员管理。"""
     storage = StorageService(db)
     knowledge = storage.get_knowledge(knowledge_id)
     if not knowledge:
         raise HTTPException(status_code=404, detail="Knowledge not found")
-    if current_user["role"] == "user" and knowledge.status != "published":
-        raise HTTPException(status_code=404, detail="Knowledge not found")
+    if current_user["role"] != "admin" and not (
+        current_user["role"] == "expert" and knowledge.created_by == current_user["id"]
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to view knowledge versions")
     return [
         {
             "id": v.id, "knowledge_id": v.knowledge_id, "version": v.version,
@@ -196,8 +226,14 @@ def update_knowledge(
     if current_user["role"] != "admin" and knowledge.created_by != current_user["id"]:
         raise HTTPException(status_code=403, detail="Not authorized to update this knowledge")
 
+    # B7-10：专家在审批流程下不得直接置为已发布。
+    payload = update.model_dump(exclude_unset=True)
+    if (payload.get("status") == "published" and current_user["role"] == "expert"
+            and not settings.EXPERT_CAN_PUBLISH):
+        raise HTTPException(status_code=403, detail="专家提交需管理员审核后才能发布")
+
     updated = storage.update_knowledge(
-        knowledge_id, changed_by=current_user["id"], **update.model_dump(exclude_unset=True)
+        knowledge_id, changed_by=current_user["id"], **payload
     )
     return _to_response(updated)
 
@@ -207,6 +243,7 @@ def update_knowledge(
 def restore_knowledge_version(
     knowledge_id: str,
     version_id: str,
+    expected_version: int,
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
@@ -219,7 +256,7 @@ def restore_knowledge_version(
     if current_user["role"] != "admin" and knowledge.created_by != current_user["id"]:
         raise HTTPException(status_code=403, detail="Not authorized to restore this knowledge")
     restored = storage.update_knowledge(
-        knowledge_id, changed_by=current_user["id"], title=version.title,
+        knowledge_id, expected_version=expected_version, changed_by=current_user["id"], title=version.title,
         content=version.content, category=version.category, crop=version.crop,
         pest_disease=version.pest_disease, source=version.source,
         source_url=version.source_url, author=version.author, status=version.status,
@@ -245,13 +282,17 @@ def delete_knowledge(
     return {"success": True, "message": "Knowledge deleted"}
 
 
-@router.post("/import", dependencies=[Depends(require_role(["expert", "admin"]))])
+@router.post("/import", dependencies=[Depends(require_role(["admin"]))])
 def bulk_import(
     request: BulkImportRequest,
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)]
 ):
     """从目录批量导入知识"""
+    try:
+        import_directory(request.directory)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     importer = KnowledgeImporter(db)
     result = importer.import_from_directory(
         directory=request.directory,
@@ -261,7 +302,7 @@ def bulk_import(
         source=request.source,
         created_by=current_user["id"]
     )
-    return {"success": True, "result": result}
+    return {"success": result['failed'] == 0, "result": result}
 
 
 @router.post("/import/json", dependencies=[Depends(require_role(["expert", "admin"]))])
@@ -271,24 +312,34 @@ async def import_json(
     db: Annotated[Session, Depends(get_db)] = None
 ):
     """导入 JSON/JSONL 格式的结构化知识"""
+    content = await read_upload_capped(file, settings.MAX_KNOWLEDGE_IMPORT_SIZE, "知识文件")
+    return await run_in_threadpool(_import_json_content, content, file.filename,
+                                  current_user["id"], db)
+
+
+def _import_json_content(content, filename, user_id, db):
     import json
 
-    storage = StorageService(db)
-    importer = KnowledgeImporter(db)
-
-    content = await read_upload_capped(file, settings.MAX_KNOWLEDGE_IMPORT_SIZE, "知识文件")
     try:
-        if file.filename.endswith('.jsonl'):
-            data = [json.loads(line) for line in content.decode('utf-8').split('\n') if line.strip()]
+        text = content.decode("utf-8-sig")
+        if (filename or "").lower().endswith('.jsonl'):
+            data = [json.loads(line) for line in text.splitlines() if line.strip()]
         else:
-            data = json.loads(content)
+            data = json.loads(text)
             if not isinstance(data, list):
                 data = [data]
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
-
-    result = importer.import_structured_data(data, created_by=current_user["id"])
-    return {"success": True, "result": result}
+    if not data:
+        raise HTTPException(status_code=400, detail="知识文件不能为空")
+    if len(data) > 1000:
+        raise HTTPException(status_code=413, detail="单次最多导入1000条知识")
+    if any(not isinstance(item, dict) or not isinstance(item.get("content"), str)
+           or not item["content"].strip() for item in data):
+        raise HTTPException(status_code=422, detail="每条知识必须是包含非空content文本的对象")
+    importer = KnowledgeImporter(db)
+    result = importer.import_structured_data(data, created_by=user_id)
+    return {"success": result.get('failed', 0) == 0, "result": result}
 
 
 @router.post("/rebuild-index", dependencies=[Depends(require_role(["admin"]))])
@@ -304,7 +355,7 @@ def rebuild_vector_index(
     """
     from app.services.rag import build_index
     from app.services.rag.indexer import (
-        DEFAULT_KNOWLEDGE_DIRS, DEFAULT_PERSIST_DIR, EMBED_MODEL,
+        DEFAULT_KNOWLEDGE_DIRS, DEFAULT_PERSIST_DIR, EMBED_MODEL, load_database_knowledge,
     )
     from app.services.rag.vector_store import LocalVectorStore
     from pathlib import Path
@@ -317,7 +368,8 @@ def rebuild_vector_index(
                 for _ in Path(kdir).rglob(ext):
                     base_docs += 1
 
-    if base_docs == 0:
+    database_docs = load_database_knowledge(db)
+    if base_docs == 0 and not database_docs:
         store = LocalVectorStore(DEFAULT_PERSIST_DIR, EMBED_MODEL)
         return {
             "success": True,
@@ -327,7 +379,11 @@ def rebuild_vector_index(
                        f"{store.count()} 块),未执行清空重建。",
         }
 
-    count = build_index(force_rebuild=True)
+    # Reload the database inside the publication lock, never pass an old router snapshot.
+    try:
+        count = build_index(force_rebuild=True)
+    except (ValueError, TimeoutError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     from app.services.rag.retriever import _retriever_cache
     _retriever_cache.clear()
     return {"success": True, "indexed_count": count, "forced": True}

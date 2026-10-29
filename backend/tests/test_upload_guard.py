@@ -130,12 +130,12 @@ class DownloadRouteTests(unittest.TestCase):
                 fh.write(HTML_BODY)
             with patch.object(settings, "UPLOAD_DIR", tmp):
                 with self.assertRaises(HTTPException) as error:
-                    get_file("evil.html")
+                    get_file("evil.html", Mock())
         self.assertEqual(error.exception.status_code, 404)
 
     def test_path_traversal_is_rejected(self):
         with self.assertRaises(HTTPException) as error:
-            get_file("../etc/passwd")
+            get_file("../etc/passwd", Mock())
         self.assertEqual(error.exception.status_code, 400)
 
     def test_image_response_carries_hardening_headers(self):
@@ -144,7 +144,7 @@ class DownloadRouteTests(unittest.TestCase):
             with open(os.path.join(tmp, name), "wb") as fh:
                 fh.write(JPEG_HEADER)
             with patch.object(settings, "UPLOAD_DIR", tmp):
-                response = get_file(name)
+                response = get_file(name, Mock())
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertIn("sandbox", response.headers["content-security-policy"])
         self.assertEqual(response.media_type, "image/jpeg")

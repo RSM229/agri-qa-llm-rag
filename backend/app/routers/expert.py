@@ -1,7 +1,11 @@
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError, OperationalError
+import uuid
+from app.models.db_models import Diagnosis, CaseRecord, SystemLog
 from app.database import get_db
 from app.routers.auth import get_current_active_user, require_role
 from app.services.storage_service import StorageService
@@ -11,11 +15,23 @@ router = APIRouter(prefix="/api/expert", tags=["expert"])
 
 
 class ReviewRequest(BaseModel):
-    final_diagnosis: str
+    expected_version: int = Field(ge=1)
+    final_diagnosis: str = Field(min_length=1, max_length=12000)
     treatment_advice: Optional[str] = ""
     prevention_advice: Optional[str] = ""
     expert_notes: Optional[str] = ""
-    create_case: bool = True
+    create_case: bool = False
+    public_question: str = Field("", max_length=6000)
+    publication_confirmed: bool = False
+
+    @field_validator("final_diagnosis", "treatment_advice", "prevention_advice", "expert_notes")
+    @classmethod
+    def validate_text(cls, value, info):
+        value = (value or "").strip()
+        if (info.field_name == "final_diagnosis" and not value) or len(value) > 12000:
+            raise ValueError("审核文本不能为空且不得超过12000字")
+        return value
+
 
 
 class CaseCreate(BaseModel):
@@ -46,6 +62,21 @@ class CaseUpdate(BaseModel):
     treatment_advice: Optional[str] = None
 
 
+class OrphanRevision(BaseModel):
+    revision_note: str = Field(min_length=1, max_length=2000)
+    final_result: str = Field(min_length=1, max_length=12000)
+    treatment_result: str = Field("", max_length=12000)
+    question: str = Field(min_length=1, max_length=6000)
+    publication_confirmed: bool = False
+
+    @field_validator("revision_note", "final_result", "question")
+    @classmethod
+    def nonblank(cls, value):
+        if not value.strip():
+            raise ValueError("请输入非空修订内容和原因")
+        return value.strip()
+
+
 def _diagnosis_to_response(d) -> dict:
     return {
         "id": d.id,
@@ -65,6 +96,10 @@ def _diagnosis_to_response(d) -> dict:
         "expert_notes": d.expert_notes,
         "created_at": to_iso(d.created_at),
         "updated_at": to_iso(d.updated_at),
+        "version": d.version,
+        "conditions": d.conditions, "medications": d.medications,
+        "expert_id": d.expert_id,
+        "questions": d.questions or [], "round": d.round,
     }
 
 
@@ -72,6 +107,7 @@ def _case_to_response(c) -> dict:
     return {
         "id": c.id,
         "source_diagnosis_id": c.source_diagnosis_id,
+        "review_key": c.review_key,
         "question": c.question,
         "crop": c.crop,
         "symptoms": c.symptoms or [],
@@ -98,6 +134,18 @@ def list_pending(
     return [_diagnosis_to_response(d) for d in diagnoses]
 
 
+@router.get("/diagnoses/{diagnosis_id}", dependencies=[Depends(require_role(["expert", "admin"]))])
+def get_review_diagnosis(diagnosis_id: str, db: Annotated[Session, Depends(get_db)]):
+    diagnosis = db.query(Diagnosis).filter(Diagnosis.id == diagnosis_id).first()
+    if diagnosis is None:
+        raise HTTPException(status_code=404, detail="诊断记录不存在")
+    result = _diagnosis_to_response(diagnosis)
+    result["review_history"] = [{"reviewer_id": log.user_id, "created_at": to_iso(log.created_at),
+        **(log.details or {})} for log in db.query(SystemLog).filter(
+            SystemLog.module == "expert", SystemLog.message == f"专家审核诊断 {diagnosis_id}").order_by(SystemLog.created_at).all()]
+    return result
+
+
 @router.post("/review/{diagnosis_id}", dependencies=[Depends(require_role(["expert", "admin"]))])
 def review_diagnosis(
     diagnosis_id: str,
@@ -105,47 +153,77 @@ def review_diagnosis(
     current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
-    storage = StorageService(db)
-    diagnosis = storage.get_diagnosis(diagnosis_id)
+    diagnosis = db.query(Diagnosis).filter(Diagnosis.id == diagnosis_id).with_for_update().first()
     if not diagnosis:
         raise HTTPException(status_code=404, detail="诊断记录不存在")
 
-    updated = storage.update_diagnosis(
-        diagnosis_id,
-        final_diagnosis=request.final_diagnosis,
-        treatment_advice=request.treatment_advice,
-        prevention_advice=request.prevention_advice,
-        expert_notes=request.expert_notes,
-        expert_reviewed=True,
-        expert_id=current_user["id"],
-        status="reviewed",
-    )
-
-    case = None
-    if request.create_case:
-        case = storage.create_case(
-            source_diagnosis_id=diagnosis_id,
-            question="；".join(diagnosis.symptoms or []),
-            crop=diagnosis.crop,
-            images=diagnosis.images or [],
-            symptoms=diagnosis.symptoms or [],
-            ai_diagnosis=diagnosis.final_diagnosis,
-            expert_diagnosis=request.final_diagnosis,
-            final_result=request.final_diagnosis,
-            treatment_result=request.treatment_advice,
-            status="published",
-            created_by=current_user["id"],
-        )
-        storage.add_log(
-            "info", "expert",
-            f"专家审核诊断 {diagnosis_id} 并生成案例",
-            {"case_id": case.id},
-            user_id=current_user["id"],
-        )
+    if diagnosis.status not in ("completed", "reviewed", "inconclusive"):
+        raise HTTPException(status_code=409, detail="诊断尚未完成，暂不可复核")
+    if request.create_case and (not request.publication_confirmed or not request.public_question.strip()):
+        raise HTTPException(status_code=422, detail="发布需确认授权、脱敏结论并填写公开问题；原始症状和图片不会公开")
+    before = _diagnosis_to_response(diagnosis)
+    try:
+        claimed = db.query(Diagnosis).filter(Diagnosis.id == diagnosis_id,
+                    Diagnosis.version == request.expected_version,
+                    Diagnosis.task_token.is_(None)).update(
+                        {Diagnosis.version: Diagnosis.version + 1}, synchronize_session=False)
+    except OperationalError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="审核状态发生变化，请刷新后重试") from exc
+    if not claimed:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="诊断版本已变化或正在生成，请刷新后重新审核")
+    db.refresh(diagnosis)
+    if diagnosis.ai_diagnosis is None:
+        diagnosis.ai_diagnosis = "" if diagnosis.expert_reviewed else (diagnosis.final_diagnosis or "")
+    diagnosis.final_diagnosis = request.final_diagnosis
+    diagnosis.treatment_advice = request.treatment_advice
+    diagnosis.prevention_advice = request.prevention_advice
+    diagnosis.expert_notes = request.expert_notes
+    diagnosis.expert_reviewed = True
+    diagnosis.expert_id = current_user["id"]
+    diagnosis.status = "reviewed"
+    diagnosis.task_token = None
+    diagnosis.task_started_at = None
+    case = db.query(CaseRecord).filter(or_(CaseRecord.review_key == diagnosis_id,
+                       CaseRecord.source_diagnosis_id == diagnosis_id)).order_by(CaseRecord.created_at).first()
+    if request.create_case or case is not None:
+        if case is None:
+            case = CaseRecord(id=str(uuid.uuid4()), source_diagnosis_id=diagnosis_id,
+                              created_by=current_user["id"])
+            db.add(case)
+        case.review_key = diagnosis_id
+        if request.create_case:
+            case.question = request.public_question.strip()
+        case.crop, case.images, case.symptoms = diagnosis.crop, [], []
+        case.ai_diagnosis = ""
+        case.expert_diagnosis = case.final_result = request.final_diagnosis
+        case.treatment_result = request.treatment_advice
+        case.status = "published" if request.create_case else "draft"
+    StorageService(db).db.info['diagnosis_transaction'] = True
+    try:
+        StorageService(db).add_message(diagnosis.session_id, "assistant",
+            f"专家已复核本诊断（版本 {diagnosis.version}），此前 AI 报告请以本次复核为准。\n"
+            + request.final_diagnosis + "\n" + request.treatment_advice + "\n" + request.prevention_advice,
+            message_type="diagnosis", metadata={"diagnosis_id": diagnosis_id,
+                "review_version": diagnosis.version, "supersedes_version": request.expected_version})
+    finally:
+        db.info.pop('diagnosis_transaction', None)
+    db.add(SystemLog(id=str(uuid.uuid4()), level="info", module="expert",
+                    message=f"专家审核诊断 {diagnosis_id}", user_id=current_user["id"],
+                    details={"before": before, "after": _diagnosis_to_response(diagnosis),
+                             "reviewer_id": current_user["id"],
+                             "publication_confirmed": request.publication_confirmed,
+                             "evidence_version": request.expected_version}))
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="审核状态发生变化，请刷新后重试") from exc
 
     return {
         "success": True,
-        "diagnosis": _diagnosis_to_response(updated),
+        "diagnosis": _diagnosis_to_response(diagnosis),
         "case": _case_to_response(case) if case else None,
     }
 
@@ -199,6 +277,10 @@ def update_case(
         raise HTTPException(status_code=404, detail="案例不存在")
 
     payload = request.model_dump(exclude_unset=True)
+    if (case.source_diagnosis_id or case.review_key) and payload.get("status") == "published":
+        raise HTTPException(status_code=409, detail="来源案例发布需通过复核或独立修订确认授权与脱敏")
+    if (case.source_diagnosis_id or case.review_key) and any(key != "status" for key in payload):
+        raise HTTPException(status_code=409, detail="来源诊断案例请通过专家复核修改结论，避免与诊断记录不一致")
     if payload.get("diagnosis"):
         payload.setdefault("expert_diagnosis", payload["diagnosis"])
         payload.pop("diagnosis", None)
@@ -208,6 +290,29 @@ def update_case(
 
     updated = storage.update_case(case_id, **payload)
     return {"success": True, "case": _case_to_response(updated)}
+
+
+@router.post("/cases/{case_id}/revise", dependencies=[Depends(require_role(["expert", "admin"]))])
+def revise_orphan_case(case_id: str, request: OrphanRevision,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)]):
+    case = db.query(CaseRecord).filter(CaseRecord.id == case_id).with_for_update().first()
+    if not case:
+        raise HTTPException(status_code=404, detail="案例不存在")
+    if not case.review_key or case.source_diagnosis_id:
+        raise HTTPException(status_code=409, detail="仅来源已删除的案例可独立修订")
+    before = _case_to_response(case)
+    case.question = request.question
+    case.expert_diagnosis = case.final_result = request.final_result
+    case.treatment_result = request.treatment_result
+    case.images, case.symptoms, case.ai_diagnosis = [], [], ""
+    case.status = "published" if request.publication_confirmed else "draft"
+    db.add(SystemLog(id=str(uuid.uuid4()), level="info", module="expert_case",
+        message=f"独立修订来源案例 {case_id}", user_id=current_user["id"],
+        details={"reviewer_id": current_user["id"], "source_key": case.review_key,
+                 "revision_note": request.revision_note, "before": before, "after": _case_to_response(case)}))
+    db.commit()
+    return {"success": True, "case": _case_to_response(case)}
 
 
 @router.delete("/cases/{case_id}", dependencies=[Depends(require_role(["admin"]))])

@@ -12,15 +12,15 @@ class PerformancePathTests(unittest.TestCase):
     @patch("app.routers.chat.assess_diagnosis")
     @patch("app.routers.chat._rag_retrieve", return_value=(None, [], []))
     @patch("app.routers.chat.StorageService")
-    def test_skip_generates_once_without_assessment(self, storage, retrieve, assess, generate):
+    def test_skip_finishes_inconclusive_without_model(self, storage, retrieve, assess, generate):
         storage.return_value.get_diagnosis.return_value = SimpleNamespace(
             user_id="user", session_id="session", crop="水稻", symptoms=["叶片发黄"],
-            candidate_diseases=[], confidence=0.4,
+            candidate_diseases=[], confidence=0.4, expert_reviewed=False, status="in_progress",
         )
-        response = continue_diagnosis("diagnosis", MultiTurnRequest(skip=True), {"id": "user"}, Mock())
+        response = continue_diagnosis("diagnosis", MultiTurnRequest(skip=True), {"id": "user"}, Mock(info={}))
         assess.assert_not_called()
-        generate.assert_called_once()
-        self.assertEqual(response["status"], "completed")
+        generate.assert_not_called()
+        self.assertEqual(response["status"], "inconclusive")
         self.assertEqual(response["confidence"], 0.4)
 
     @patch("app.routers.chat.settings.DIAGNOSIS_MAX_ROUNDS", 5)
@@ -31,9 +31,9 @@ class PerformancePathTests(unittest.TestCase):
     def test_normal_followup_still_checks_sufficiency(self, storage, retrieve, assess, generate):
         storage.return_value.get_diagnosis.return_value = SimpleNamespace(
             user_id="user", session_id="session", crop="水稻", symptoms=["叶片发黄"],
-            candidate_diseases=[], confidence=0.4,
+            candidate_diseases=[], confidence=0.4, expert_reviewed=False, status="in_progress",
         )
-        response = continue_diagnosis("diagnosis", MultiTurnRequest(user_response="有斑点"), {"id": "user"}, Mock())
+        response = continue_diagnosis("diagnosis", MultiTurnRequest(user_response="有斑点"), {"id": "user"}, Mock(info={}))
         assess.assert_called_once()
         generate.assert_not_called()
         self.assertEqual(response["status"], "need_more_info")

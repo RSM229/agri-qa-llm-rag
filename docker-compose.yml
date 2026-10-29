@@ -5,10 +5,14 @@ services:
     image: mysql:8.0
     container_name: agri-rag-mysql
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root123}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set a separate MYSQL_ROOT_PASSWORD}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-ai_assistant}
-      MYSQL_USER: ${MYSQL_USER:-ai_user}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-root123}
+      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER to a non-root account}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in root .env}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - 'test "$$MYSQL_ROOT_PASSWORD" != "$$MYSQL_PASSWORD" || { echo "Root and application passwords must differ" >&2; exit 1; }; exec docker-entrypoint.sh mysqld'
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -25,37 +29,51 @@ services:
     env_file:
       - ./backend/.env
     environment:
+      - APP_ENV=production
+      - AUTH_TRUSTED_PROXY_HOSTS=["frontend"]
+      - SMS_DEV_MODE=false
       - USE_MYSQL=true
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
-      - MYSQL_USER=${MYSQL_USER:-ai_user}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-root123}
+      - MYSQL_USER=${MYSQL_USER:?Set MYSQL_USER to a non-root account}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in root .env}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-ai_assistant}
-      - SECRET_KEY=${SECRET_KEY:-your-secret-key-change-in-production}
+      - SECRET_KEY=${SECRET_KEY:?Set a random SECRET_KEY of at least 32 characters}
       - RAG_ENABLED=true
       - RAG_PERSIST_DIR=/app/data/vector_store
+      - RAG_SOURCE_ROOT=/app/agri-wiki
       - UPLOAD_DIR=/app/uploads
+      - HF_HOME=/home/app/.cache/huggingface
+      - LOCAL_ASR_ROOT=/opt/wsyue-asr
+      - LOCAL_HAKKA_MODEL_ROOT=/opt/hakka-ttasr
+      - LOCAL_HAKKA_CT2_ROOT=/opt/hakka-int8
       # 容器内不能用 127.0.0.1 访问宿主机 Ollama；固定走 host.docker.internal，
       # 需要换地址时用 shell 变量覆盖：OLLAMA_BASE_URL=... docker compose up -d
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=15)"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 240s
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./backend:/app
-      # 不要挂载 ./data:/app/data：顶层 data/ 为空目录，会覆盖镜像内 /app/data，
-      # 使 vector_store 找不到索引而静默退化为纯大模型作答（health 仍报 rag_enabled）。
-      # 当前索引由上面的 ./backend:/app 提供，即 backend/data/vector_store。
-      #
-      # BGE 向量模型的权重来自宿主机 HF 缓存，必须只读挂入，否则容器内加载失败。
-      # 宿主路径因机器而异（本机为 C:/Users/CSM/.cache/huggingface），故用变量覆盖：
-      #   项目根 .env 写 HF_CACHE_DIR=...，或 shell 前缀 HF_CACHE_DIR=... docker compose up
-      # 未设置时退回 ./.hf-cache（空目录会导致模型加载失败，仅作占位提示）。
-      - ${HF_CACHE_DIR:-./.hf-cache}:/root/.cache/huggingface:ro
-      # 方言 ASR 权重由宿主机下载，不打入镜像；缺这两个挂载则客家话/粤语识别不可用。
+      - backend_uploads:/app/uploads
+      - ./backend/data/image_model:/app/data/image_model:ro
+      - ./backend/data/vector_store:/app/data/vector_store
+      - ./agri-wiki:/app/agri-wiki:ro
+      - ./backend/data/knowledge_base:/app/data/knowledge_base:ro
+      - ${HF_CACHE_DIR:-./.hf-cache}:/home/app/.cache/huggingface:ro
       - ./datasets/speech/models/hakka_ttasr:/opt/hakka-ttasr:ro
+      - ./backend/data/asr/hakka-int8:/opt/hakka-int8:ro
       - ./WSYue-ASR:/opt/wsyue-asr:ro
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       mysql:
         condition: service_healthy
@@ -67,9 +85,10 @@ services:
       dockerfile: Dockerfile
     container_name: agri-rag-frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - backend
 
 volumes:
   mysql_data:
+  backend_uploads:

@@ -1,13 +1,19 @@
+import asyncio
+import anyio
+from contextlib import aclosing, suppress
+from app.services import chat_turns
 import json
 import logging
+import re
 import uuid
 from typing import Annotated, List, Optional, AsyncGenerator
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy.orm import Session
-from app.database import get_db
+from sqlalchemy.exc import SQLAlchemyError
+from app.database import get_db, SessionLocal
 from app.routers.auth import get_current_active_user, require_phone_verified
 from app.config import settings
 from app.services.storage_service import StorageService
@@ -29,55 +35,73 @@ from app.services.rag import (
     extract_entities,
 )
 from app.services.rag.ingest import KnowledgeImporter
-from app.services.rag.references import format_references, ReferenceFilter
-from app.services.rag.evidence import evidence_reply, check_dose_answer, DOSE_QUESTION
-from app.utils import read_upload_capped, sniff_image, to_iso
+from app.services.rag.references import format_references
+from app.services.rag.evidence import evidence_reply, check_dose_answer
+from app.services.rag.prompt import visible_documents, build_rag_context
+from app.utils import read_upload_capped, sniff_image, to_iso, validate_image_base64, owned_image_base64
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 logger = logging.getLogger(__name__)
-
-
 class ChatMessage(BaseModel):
-    session_id: str
-    content: str
+    request_id: Optional[str] = Field(None, pattern=r"^[0-9a-fA-F-]{36}$")
+    session_id: str = Field(max_length=128)
+    content: str = Field(min_length=1, max_length=6000)
 
 
 class StreamChatRequest(BaseModel):
-    session_id: str
-    content: str
-    text_provider: str = "local"
-    model: str = ""
-    temperature: float = 0.7
-    max_tokens: Optional[int] = None
+    request_id: Optional[str] = Field(None, pattern=r"^[0-9a-fA-F-]{36}$")
+    session_id: str = Field(max_length=128)
+    content: str = Field(min_length=1, max_length=6000)
+    text_provider: str = Field("local", max_length=64)
+    model: str = Field("", max_length=128)
+    temperature: float = Field(0.7, ge=0, le=2, allow_inf_nan=False)
+    max_tokens: Optional[int] = Field(None, ge=1, le=8192)
     use_rag: bool = True
 
 
 class VisionRequest(BaseModel):
-    session_id: str
-    image_base64: str
-    prompt: str = "请识别图片中的农作物病虫害，并给出防治建议"
-    vision_provider: str = "local"
+    session_id: str = Field(max_length=128)
+    image_base64: str = Field(max_length=14 * 1024 * 1024)
+    prompt: str = Field("请识别图片中的农作物病虫害，并给出防治建议", max_length=2000)
+    vision_provider: str = Field("local", max_length=64)
+
+    _validate_image = field_validator("image_base64")(validate_image_base64)
 
 
 class SynthesizeRequest(BaseModel):
-    text: str
-    voice_provider: str = "local"
+    text: str = Field(min_length=1, max_length=2000)
+    voice_provider: str = Field("local", max_length=64)
 
 
 class DiagnosisRequest(BaseModel):
-    session_id: str
-    crop: str
-    symptoms: str
-    conditions: str = ""
-    medications: str = ""
-    images: List[str] = []
+    session_id: str = Field(max_length=128)
+    crop: str = Field(max_length=100)
+    symptoms: str = Field(max_length=6000)
+    conditions: str = Field("", max_length=2000)
+    medications: str = Field("", max_length=2000)
+    images: List[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("images")
+    @classmethod
+    def validate_images(cls, values):
+        for value in values:
+            # 小程序已有上传流程传本站文件链接，不能将其误判为非法base64。
+            if not re.fullmatch(r"/api/files/[0-9a-fA-F-]{36}\.(?:jpg|jpeg|png|webp|gif)", value):
+                validate_image_base64(value)
+        return values
+
+    @model_validator(mode="after")
+    def require_symptoms_or_image(self):
+        if not self.symptoms.strip() and not self.images:
+            raise ValueError("请填写症状或上传图片")
+        return self
 
 
 class MultiTurnRequest(BaseModel):
     # 当前诊断记录已经包含 session_id；兼容小程序只提交 user_response。
-    session_id: str = ""
-    user_response: str = ""
+    session_id: str = Field("", max_length=128)
+    user_response: str = Field("", max_length=6000)
     skip: bool = False
 
 
@@ -105,7 +129,7 @@ def _rag_retrieve(query: str, crop: str = "", pest_disease: str = "") -> tuple:
             rerank=settings.RAG_RERANK,
         )
         # 过滤低相关度噪声
-        docs = [d for d in docs if d.get("score", 0) >= settings.RAG_MIN_SCORE]
+        docs = visible_documents([d for d in docs if d.get("score", 0) >= settings.RAG_MIN_SCORE])
         if not docs:
             return build_rag_system_prompt([]), [], []
 
@@ -128,7 +152,7 @@ def _rag_retrieve(query: str, crop: str = "", pest_disease: str = "") -> tuple:
         return build_rag_system_prompt(docs), docs, citations
     except Exception as e:
         logger.exception("RAG retrieve failed")
-        return None, [], []
+        raise HTTPException(status_code=503, detail='知识检索暂时不可用，请稍后重试') from e
 
 
 @router.post("/search")
@@ -144,11 +168,10 @@ def rag_search(
     try:
         # 提取实体用于过滤
         entities = extract_entities(request.content)
-        filter_metadata = {}
-        if len(entities["crops"]) == 1:
-            filter_metadata["crop"] = entities["crops"][0]
-
-        docs = retrieve(request.content, top_k=settings.RAG_TOP_K, filter_metadata=filter_metadata if filter_metadata else None)
+        # Entity extraction is a hint, not an explicit metadata filter from the user.
+        # Legacy raw documents can discuss this crop without a structured crop label.
+        # Keep explicit filters in the retriever strict, while searching the actual question here.
+        docs = retrieve(request.content, top_k=settings.RAG_TOP_K)
         results = [
             {"text": d["text"], "source": d["source"], "type": d["type"], "score": d["score"], "metadata": d.get("metadata", {})}
             for d in docs
@@ -189,16 +212,107 @@ def list_my_diagnoses(
 
 def _history_for_current_turn(messages, current_message):
     # MySQL timestamps may tie within a second; explicitly put this turn last.
-    previous = [m for m in messages if m.id != current_message.id]
+    sequence = getattr(current_message, 'sequence', None)
+    previous = [m for m in messages if m.id != current_message.id
+                and (sequence is None or getattr(m, 'sequence', None) is None or m.sequence < sequence)
+                and not (m.role == 'assistant' and (getattr(m, 'meta', None) or {}).get('interrupted'))]
     ordered = (previous + [current_message])[-settings.CHAT_HISTORY_LIMIT:] if settings.CHAT_HISTORY_LIMIT > 0 else previous + [current_message]
-    return [{"role": m.role, "content": m.content} for m in ordered]
+    return [{"role": m.role, "content": m.content} for m in ordered if m.role in ("user", "assistant")]
+
+
+def _save_stream_message(*args, **kwargs):
+    with SessionLocal() as db:
+        try:
+            return StorageService(db).add_message(*args, **kwargs).id
+        except Exception:
+            db.rollback()
+            raise
+
+
+def _allowed_chat_models():
+    return {m.strip() for m in settings.CHAT_ALLOWED_MODELS.split(",") if m.strip()} or {
+        settings.OLLAMA_DEFAULT_MODEL, settings.OLLAMA_LARGE_MODEL}
 
 
 @router.post("", response_model=dict)
-def send_message(
+def send_message(message: ChatMessage,
+                 current_user: Annotated[dict, Depends(require_phone_verified)],
+                 db: Annotated[Session, Depends(get_db)]):
+    if settings.OLLAMA_DEFAULT_MODEL not in _allowed_chat_models():
+        raise HTTPException(403, "模型不在允许列表中")
+    token, cached = chat_turns.claim(message, current_user)
+    if cached:
+        return cached
+    result = None
+    try:
+        result = _send_message(message, current_user, db, token)
+        return result
+    finally:
+        chat_turns.finish(message.session_id, token, result)
+
+
+@router.post("/stream")
+async def stream_message(request: StreamChatRequest,
+                         current_user: Annotated[dict, Depends(require_phone_verified)],
+                         db: Annotated[Session, Depends(get_db)]):
+    from app.services.ai.ollama import resolve_model
+    from app.services.ai.manager import normalize_text_provider
+    request.text_provider = normalize_text_provider(request.text_provider)
+    allowed = _allowed_chat_models()
+    if request.text_provider in ("local", "ollama"):
+        request.model = resolve_model(request.model)
+    if request.model and request.model not in allowed:
+        raise HTTPException(403, "模型不在允许列表中")
+    budget = 8192 if current_user.get("role") == "admin" else settings.CHAT_USER_MAX_TOKENS
+    request.max_tokens = min(request.max_tokens or settings.OLLAMA_MAX_TOKENS, budget)
+    token, cached = await run_in_threadpool(chat_turns.claim, request, current_user)
+    if cached:
+        async def replay():
+            for event in ({"type": "sources", "sources": cached.get("sources", []), "citations": cached.get("citations", [])},
+                          {"type": "message", "content": cached["content"], "reasoning_content": cached.get("reasoning_content", "")},
+                          {"type": "done", "message_id": cached["message_id"]}):
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+        return StreamingResponse(replay(), media_type="text/event-stream")
+    async def events():
+        response = await _stream_message(request, current_user, db, token)
+        async with aclosing(response.body_iterator):
+            async for event in response.body_iterator:
+                yield {"type": "event", "event": event}
+        yield {"type": "done"}
+
+    async def coordinated():
+        result = None
+        try:
+            async with aclosing(_timed_chunks(events())) as chunks:
+                async for chunk in chunks:
+                    if chunk["type"] == "heartbeat":
+                        yield ": heartbeat\n\n"
+                        continue
+                    if chunk["type"] == "done":
+                        break
+                    event = chunk["event"]
+                    if event.startswith("data: "):
+                        data = json.loads(event[6:])
+                        if data.get("type") == "done":
+                            result = await run_in_threadpool(chat_turns.saved_result, data["message_id"])
+                            await run_in_threadpool(chat_turns.finish, request.session_id, token, result)
+                    yield event
+        except Exception:
+            logger.exception("Chat request failed: %s", token)
+            yield "data: " + json.dumps({"type": "error", "content": "回答生成超时或失败，请刷新查看已保存结果", "request_id": request.request_id}, ensure_ascii=False) + "\n\n"
+        finally:
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(chat_turns.finish, request.session_id, token, result)
+    return StreamingResponse(coordinated(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+
+def _send_message(
     message: ChatMessage,
     current_user: Annotated[dict, Depends(require_phone_verified)],
-    db: Annotated[Session, Depends(get_db)]
+    db: Annotated[Session, Depends(get_db)],
+    generation_token: Optional[str] = None,
 ):
     storage = StorageService(db)
 
@@ -206,74 +320,116 @@ def send_message(
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    current_message = storage.add_message(message.session_id, "user", message.content)
+    current_message = storage.add_message(message.session_id, "user", message.content, generation_token=generation_token)
 
-    messages = storage.get_messages(message.session_id, limit=settings.CHAT_HISTORY_LIMIT)
+    messages = storage.get_messages(message.session_id, limit=settings.CHAT_HISTORY_LIMIT,
+                                    through_sequence=current_message.sequence)
     message_history = _history_for_current_turn(messages, current_message)
+    db.close()  # History is now plain data; release the connection before inference.
 
     # RAG 检索
     rag_prompt, retrieved_docs, citations = _rag_retrieve(message.content)
+    if retrieved_docs:
+        message_history.insert(max(0, len(message_history) - 1),
+                               {'role': 'user', 'content': build_rag_context(retrieved_docs)})
     guarded_reply = evidence_reply(message.content, retrieved_docs)
+    if not guarded_reply and rag_prompt and not retrieved_docs:
+        guarded_reply = '知识库中暂无充分依据回答该问题，请补充作物、症状或相关资料。'
     if guarded_reply:
-        storage.add_message(message.session_id, "assistant", guarded_reply)
-        return {"success": True, "content": guarded_reply, "sources": [], "citations": []}
+        saved = storage.add_message(message.session_id, "assistant", guarded_reply, generation_token=generation_token)
+        return {"success": True, "content": guarded_reply, "sources": [], "citations": [], "message_id": saved.id}
 
-    # 调用 AI
+    # Only inference failures become model errors. Persistence has its own boundary.
+    failed = False
     try:
         provider = get_provider()
-        ai_response = provider.chat(message_history, system_prompt=rag_prompt)
+        ai_response = provider.chat(message_history, system_prompt=rag_prompt, max_tokens=min(settings.OLLAMA_MAX_TOKENS, 8192 if current_user.get("role") == "admin" else settings.CHAT_USER_MAX_TOKENS))
+        if not ai_response or not ai_response.strip():
+            raise RuntimeError("Empty model response")
         ai_response = check_dose_answer(message.content, ai_response, retrieved_docs)
         ai_response = format_references(ai_response, citations)
-        metadata = {}
-        if retrieved_docs:
-            metadata["retrieved_sources"] = [d["source"] for d in retrieved_docs]
-            metadata["citations"] = citations
-        storage.add_message(message.session_id, "assistant", ai_response, metadata=metadata)
-        return {
-            "success": True,
-            "content": ai_response,
-            "sources": [d["source"] for d in retrieved_docs] if retrieved_docs else [],
-            "citations": citations,
-        }
-    except Exception as e:
-        logger.warning("AI provider failed: %s", e)
-        fallback_response = "抱歉，AI服务暂时不可用，请稍后重试。"
-        metadata = {}
-        if retrieved_docs:
-            metadata["retrieved_sources"] = [d["source"] for d in retrieved_docs]
-            metadata["citations"] = citations
-        storage.add_message(message.session_id, "assistant", fallback_response, metadata=metadata)
-        return {
-            "success": True,
-            "content": fallback_response,
-            "sources": [d["source"] for d in retrieved_docs] if retrieved_docs else [],
-            "citations": citations,
-        }
+    except Exception:
+        logger.exception("AI provider failed")
+        failed = True
+        ai_response = "抱歉，AI服务暂时不可用，请稍后重试。"
+    metadata = {"interrupted": True} if failed else {}
+    if retrieved_docs:
+        metadata["retrieved_sources"] = [d["source"] for d in retrieved_docs]
+        metadata["citations"] = citations
+    try:
+        saved = storage.add_message(message.session_id, "assistant", ai_response, metadata=metadata, generation_token=generation_token)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Saving assistant message failed")
+        raise HTTPException(status_code=503, detail="回答保存失败，请稍后重试")
+    if failed:
+        raise HTTPException(status_code=502, detail=ai_response, headers={"X-Message-ID": saved.id})
+    return {
+        "success": True, "message_id": saved.id, "content": ai_response,
+        "sources": [d["source"] for d in retrieved_docs], "citations": citations,
+    }
 
 
-@router.post("/stream")
-async def stream_message(
+async def _timed_chunks(source):
+    pending = None
+    deadline = asyncio.get_running_loop().time() + settings.CHAT_TOTAL_TIMEOUT
+    try:
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise TimeoutError("Generation deadline exceeded")
+            if pending is None:
+                pending = asyncio.create_task(anext(source))
+            ready, _ = await asyncio.wait({pending}, timeout=min(10, remaining))
+            if not ready:
+                yield {"type": "heartbeat"}
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                raise RuntimeError("Provider ended without completion")
+            pending = None
+            yield chunk
+            if chunk.get("type") == "done":
+                return
+    finally:
+        with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(5):
+                if pending is not None:
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await pending
+                await source.aclose()
+
+
+async def _stream_message(
     request: StreamChatRequest,
     current_user: Annotated[dict, Depends(require_phone_verified)],
-    db: Annotated[Session, Depends(get_db)]
+    db: Annotated[Session, Depends(get_db)],
+    generation_token: Optional[str] = None,
 ):
     storage = StorageService(db)
 
-    session = storage.get_session(request.session_id)
-    if not session or session.user_id != current_user["id"]:
-        raise HTTPException(status_code=404, detail="Session not found")
+    def prepare_turn():
+        session = storage.get_session(request.session_id)
+        if not session or session.user_id != current_user["id"]:
+            raise HTTPException(status_code=404, detail="Session not found")
+        current_message = storage.add_message(request.session_id, "user", request.content, generation_token=generation_token)
+        messages = storage.get_messages(request.session_id, limit=settings.CHAT_HISTORY_LIMIT,
+                                        through_sequence=current_message.sequence)
+        history = _history_for_current_turn(messages, current_message)
+        db.close()
+        prompt, docs, refs = _rag_retrieve(request.content) if request.use_rag else (None, [], [])
+        return history, prompt, docs, refs
 
-    current_message = storage.add_message(request.session_id, "user", request.content)
-
-    messages = storage.get_messages(request.session_id, limit=settings.CHAT_HISTORY_LIMIT)
-    message_history = _history_for_current_turn(messages, current_message)
-
-    # RAG 检索
-    rag_prompt, retrieved_docs, citations = None, [], []
-    if request.use_rag:
-        rag_prompt, retrieved_docs, citations = _rag_retrieve(request.content)
+    message_history, rag_prompt, retrieved_docs, citations = await run_in_threadpool(prepare_turn)
+    if retrieved_docs:
+        message_history.insert(max(0, len(message_history) - 1),
+                               {'role': 'user', 'content': build_rag_context(retrieved_docs)})
     guarded_reply = evidence_reply(request.content, retrieved_docs)
-    hold_dose_answer = bool(DOSE_QUESTION.search(request.content))
+    if not guarded_reply and rag_prompt and not retrieved_docs:
+        guarded_reply = '知识库中暂无充分依据回答该问题，请补充作物、症状或相关资料。'
+    # Model output may introduce a dose even when the question did not request one.
 
     message_id = str(uuid.uuid4())
     full_content = ""
@@ -281,64 +437,83 @@ async def stream_message(
 
     async def event_generator():
         nonlocal full_content, full_reasoning
-        if guarded_reply:
-            storage.add_message(request.session_id, "assistant", guarded_reply)
-            yield f"data: {json.dumps({'type': 'message', 'content': guarded_reply, 'reasoning_content': ''}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'message_id': message_id})}\n\n"
-            return
-        reference_filter = ReferenceFilter() if citations else None
+        completed = False
         try:
+            if guarded_reply:
+                await run_in_threadpool(_save_stream_message, request.session_id, "assistant", guarded_reply, message_id=message_id, generation_token=generation_token)
+                completed = True
+                yield f"data: {json.dumps({'type': 'message', 'content': guarded_reply, 'reasoning_content': ''}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'message_id': message_id})}\n\n"
+                return
             # 发送检索到的来源信息(含可追溯引用)
             if retrieved_docs:
                 yield f"data: {json.dumps({'type': 'sources', 'sources': [d['source'] for d in retrieved_docs], 'citations': citations}, ensure_ascii=False)}\n\n"
 
-            async for chunk in stream_chat(
+            chunks = _timed_chunks(stream_chat(
                 message_history,
                 text_provider=request.text_provider,
                 model=request.model or None,
                 system_prompt=rag_prompt,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
-            ):
-                if chunk.get("type") == "done":
-                    if reference_filter:
-                        # 来源由前端「查看知识依据」结构化展示，正文不再追加脚注，避免两处重复
-                        tail = reference_filter.finish()
-                        full_content += tail
-                        if not hold_dose_answer:
-                            yield f"data: {json.dumps({'type': 'message', 'content': tail, 'reasoning_content': ''}, ensure_ascii=False)}\n\n"
-                    if hold_dose_answer:
-                        full_content = check_dose_answer(request.content, full_content, retrieved_docs)
-                        yield f"data: {json.dumps({'type': 'message', 'content': full_content, 'reasoning_content': ''}, ensure_ascii=False)}\n\n"
-                    meta = {}
-                    if retrieved_docs:
-                        meta["retrieved_sources"] = [d["source"] for d in retrieved_docs]
-                        meta["citations"] = citations
-                    storage.add_message(
-                        request.session_id,
-                        "assistant",
-                        full_content,
-                        reasoning_content=full_reasoning,
-                        metadata=meta
-                    )
-                    yield f"data: {json.dumps({'type': 'done', 'message_id': message_id}, ensure_ascii=False)}\n\n"
-                    break
-
-                content = chunk.get("content", "")
-                if reference_filter:
-                    content = reference_filter.feed(content)
-                reasoning = chunk.get("reasoning_content", "")
-                full_content += content
-                full_reasoning += reasoning
-
-                if not hold_dose_answer:
-                    yield f"data: {json.dumps({'type': 'message', 'content': content, 'reasoning_content': reasoning})}\n\n"
-
+            ))
+            async with aclosing(chunks):
+                async for chunk in chunks:
+                    if chunk.get("type") == "heartbeat":
+                        yield ": heartbeat\n\n"
+                        continue
+                    if chunk.get("type") == "error":
+                        raise RuntimeError(chunk.get("content") or "模型服务调用失败")
+                    if chunk.get("type") == "done":
+                        if not full_content.strip():
+                            raise RuntimeError("Empty model response")
+                        full_content = format_references(
+                            check_dose_answer(request.content, full_content, retrieved_docs), citations)
+                        full_reasoning = format_references(
+                            check_dose_answer(request.content, full_reasoning, retrieved_docs), citations)
+                        if not full_content.strip():
+                            raise RuntimeError("Empty model response")
+                        meta = {}
+                        if retrieved_docs:
+                            meta["retrieved_sources"] = [d["source"] for d in retrieved_docs]
+                            meta["citations"] = citations
+                        await run_in_threadpool(
+                            _save_stream_message,
+                            request.session_id,
+                            "assistant",
+                            full_content,
+                            reasoning_content=full_reasoning,
+                            metadata=meta,
+                            message_id=message_id,
+                            generation_token=generation_token,
+                        )
+                        completed = True
+                        yield f"data: {json.dumps({'type': 'message', 'content': full_content, 'reasoning_content': full_reasoning}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'message_id': message_id}, ensure_ascii=False)}\n\n"
+                        break
+                    full_content += chunk.get("content", "")
+                    full_reasoning += chunk.get("reasoning_content", "")
+        except (asyncio.CancelledError, GeneratorExit):
+            if completed:
+                raise
+            with anyio.CancelScope(shield=True):
+                with anyio.move_on_after(5):
+                    try:
+                        await run_in_threadpool(_save_stream_message, request.session_id, "assistant", format_references(check_dose_answer(request.content, full_content, retrieved_docs), citations) or "回答已中断", metadata={"interrupted": True}, message_id=message_id, generation_token=generation_token)
+                    except (SQLAlchemyError, ValueError):
+                        logger.exception("Saving cancelled response failed")
+            raise
+        except SQLAlchemyError:
+            logger.exception("Saving streamed response failed")
+            yield f"data: {json.dumps({'type': 'error', 'content': '回答保存失败，请稍后重试'}, ensure_ascii=False)}\n\n"
         except Exception as e:
-            error_content = f"对话错误: {str(e)}"
-            storage.add_message(request.session_id, "assistant", error_content)
-            yield f"data: {json.dumps({'type': 'message', 'content': error_content, 'reasoning_content': ''})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'message_id': message_id})}\n\n"
+            logger.exception("Chat stream failed: %s", message_id)
+            error_content = "回答生成失败，请稍后重试"
+            try:
+                await run_in_threadpool(_save_stream_message, request.session_id, "assistant", format_references(check_dose_answer(request.content, full_content, retrieved_docs), citations) or error_content, metadata={"interrupted": True}, message_id=message_id, generation_token=generation_token)
+            except (SQLAlchemyError, ValueError):
+                logger.exception("Saving interrupted stream failed")
+            yield f"data: {json.dumps({'type': 'error', 'content': error_content, 'code': 'GENERATION_FAILED', 'message_id': message_id}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -387,6 +562,8 @@ def vision_analysis(
     disease = ""
     confidence = 0.0
 
+    citations = []
+
     # 2) 云端视觉模型（仅当显式允许云端 API 时才走；纯本地模式下跳过）
     if cloud_allowed() and settings.DASHSCOPE_API_KEY:
         try:
@@ -427,6 +604,7 @@ def vision_analysis(
                     "overlay_image": diagnosis.get("overlay_image", ""),
                     "regions": diagnosis.get("regions", []),
                 }
+                rag_prompt, _, citations = _rag_retrieve(f"{crop} {disease} 症状 防治", crop=crop)
                 prompt_text = (
                     f"用户上传了一张作物图片。本地深度集成视觉模型(YOLO检测+MobileNetV3分类)识别结果："
                     f"{summarize_integrated(diagnosis)}。"
@@ -435,7 +613,7 @@ def vision_analysis(
                 )
                 # 说明文本同样由本地模型生成（此前硬编码走 DeepSeek，本地模式下必须换掉）
                 try:
-                    result = get_provider().chat([{"role": "user", "content": prompt_text}])
+                    result = get_provider().chat([{"role": "user", "content": prompt_text}], system_prompt=rag_prompt or build_rag_system_prompt([]))
                 except Exception as e:
                     logger.warning("本地视觉说明文本生成失败，回退通用话术: %s", e)
                     result = ""
@@ -443,9 +621,6 @@ def vision_analysis(
             logger.warning("本地图像分类（YOLO+MobileNetV3）失败，回退通用话术: %s", e)
 
     # 4) 图像 + RAG 知识库融合
-    citations = []
-    if disease or crop:
-        _, _, citations = _rag_retrieve(f"{crop} {disease} 症状 防治", crop=crop)
 
     # 5) 兜底
     if not result:
@@ -487,7 +662,7 @@ def vision_analysis(
     if not quality.get("passed"):
         result = f"⚠️ 图片质量提示：{quality.get('message')}\n\n{result}"
 
-    storage.add_message(
+    saved = storage.add_message(
         request.session_id,
         "assistant",
         result,
@@ -497,6 +672,7 @@ def vision_analysis(
     return {
         "success": True,
         "content": result,
+        "message_id": saved.id,
         "image_analysis": image_analysis,
         "quality": quality,
         "citations": citations,
@@ -507,9 +683,9 @@ def vision_analysis(
 
 @router.post("/vision/upload")
 async def vision_upload(
-    session_id: str = Form(...),
-    prompt: str = Form("请识别图片中的农作物病虫害，并给出防治建议"),
-    vision_provider: str = Form("tongyi"),
+    session_id: str = Form(..., max_length=128),
+    prompt: str = Form("请识别图片中的农作物病虫害，并给出防治建议", max_length=2000),
+    vision_provider: str = Form("tongyi", max_length=64),
     file: UploadFile = File(...),
     current_user: Annotated[dict, Depends(require_phone_verified)] = None,
     db: Annotated[Session, Depends(get_db)] = None
@@ -518,7 +694,7 @@ async def vision_upload(
     import base64
 
     storage = StorageService(db)
-    session = storage.get_session(session_id)
+    session = await run_in_threadpool(storage.get_session, session_id)
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
@@ -534,44 +710,49 @@ async def vision_upload(
     if hit is None:
         raise HTTPException(status_code=415, detail="图片内容不是有效的 JPG/PNG/WEBP/GIF")
     image_base64 = base64.b64encode(image_bytes).decode('utf-8')
+    try:
+        request = await run_in_threadpool(
+            VisionRequest, session_id=session_id, image_base64=image_base64,
+            prompt=prompt, vision_provider=vision_provider,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="图片无效、像素过多或输入过长") from exc
 
-    # 保存原始图片，保证诊断历史和案例中的图片链接可复用
+    file_url = await run_in_threadpool(
+        _save_vision_upload, storage, image_bytes, hit[0], file.filename,
+        hit[1], session_id, current_user["id"],
+    )
+    result = await run_in_threadpool(vision_analysis, request, current_user, db, image_url=file_url)
+    result["file_url"] = file_url
+    return result
+
+
+def _save_vision_upload(storage, image_bytes, file_ext, original_name, file_type, session_id, user_id):
+    # 落盘和元数据写入均在线程池完成，失败时清理文件。
     import os
-    file_ext = hit[0]
     filename = f"{uuid.uuid4()}{file_ext}"
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     saved_path = os.path.join(settings.UPLOAD_DIR, filename)
     with open(saved_path, "wb") as output:
         output.write(image_bytes)
 
-    storage.create_file_meta(
-        user_id=current_user["id"],
-        session_id=session_id,
-        filename=filename,
-        original_name=file.filename,
-        file_type=file.content_type,
-        file_size=str(len(image_bytes)),
-        file_path=saved_path
-    )
-
-    # 调用视觉分析（由 vision_analysis 统一写入用户图片消息，避免重复）
-    file_url = f"/api/files/{filename}"
-    request = VisionRequest(
-        session_id=session_id,
-        image_base64=image_base64,
-        prompt=prompt,
-        vision_provider=vision_provider
-    )
-    result = vision_analysis(request, current_user, db, image_url=file_url)
-    result["file_url"] = file_url
-    return result
+    try:
+        storage.create_file_meta(
+            user_id=user_id, session_id=session_id, filename=filename,
+            original_name=original_name, file_type=file_type,
+            file_size=str(len(image_bytes)), file_path=saved_path,
+        )
+    except Exception:
+        os.remove(saved_path)
+        raise
+    return f"/api/files/{filename}"
 
 
 @router.post("/audio/transcribe")
 async def transcribe_audio(
-    session_id: str = Form(""),
-    voice_provider: str = Form("local"),
-    dialect: str = Form(""),
+    session_id: str = Form("", max_length=128),
+    voice_provider: str = Form("local", max_length=64),
+    dialect: str = Form("", max_length=16),
     file: UploadFile = File(...),
     current_user: Annotated[dict, Depends(require_phone_verified)] = None,
     db: Annotated[Session, Depends(get_db)] = None
@@ -579,7 +760,7 @@ async def transcribe_audio(
     storage = StorageService(db)
 
     if session_id:
-        session = storage.get_session(session_id)
+        session = await run_in_threadpool(storage.get_session, session_id)
         if not session or session.user_id != current_user["id"]:
             raise HTTPException(status_code=404, detail="Session not found")
 
@@ -609,7 +790,9 @@ async def transcribe_audio(
     if not text and cloud_allowed() and settings.DASHSCOPE_API_KEY:
         try:
             provider = get_voice_provider(voice_provider)
-            text = await provider.speech_to_text(audio_bytes)
+            # provider 是同步实例（TongyiSyncProvider 等），await 同步方法会先阻塞
+            # 事件循环再抛 TypeError；改为线程池执行，避免阻塞与结果被丢弃。
+            text = await run_in_threadpool(provider.speech_to_text, audio_bytes)
         except Exception as e:
             logger.warning("云端语音识别失败: %s", e, exc_info=True)
 
@@ -624,9 +807,8 @@ async def transcribe_audio(
     if not text:
         raise HTTPException(status_code=422, detail="本地语音识别未能识别出内容，请使用文字输入或换一段更清晰的录音。")
 
-    if session_id:
-        storage.add_message(session_id, "user", text, message_type="audio")
-
+    # 转写结果仅作为草稿返回，由前端「确认发送」时落库一次，
+    # 避免后端提前落库 + 小程序确认发送造成重复消息（B6-5）。
     return {"success": True, "text": text}
 
 
@@ -674,11 +856,57 @@ def synthesize_audio(
     with open(filepath, "wb") as f:
         f.write(audio_bytes)
 
+    # 登记文件元数据：使回放接口能按归属鉴权返回（media_access cookie），
+    # 并纳入 FileMeta 清理与统计链路，避免产生无法管理的孤儿音频。
+    storage = StorageService(db)
+    try:
+        storage.create_file_meta(
+            user_id=current_user["id"],
+            session_id=None,
+            filename=filename,
+            original_name=filename,
+            file_type="audio/wav",
+            file_size=str(len(audio_bytes)),
+            file_path=filepath,
+        )
+    except Exception:
+        # 元数据写入失败则回收已落盘文件，避免留下无法管理的孤儿文件。
+        try:
+            os.remove(filepath)
+        except OSError:
+            pass
+        raise
+
     return {"success": True, "url": f"/api/files/{filename}"}
 
 
 @router.post("/diagnosis")
-def start_diagnosis(
+def start_diagnosis(request: DiagnosisRequest,
+    current_user: Annotated[dict, Depends(require_phone_verified)],
+    db: Annotated[Session, Depends(get_db)]):
+    from app.models.db_models import Diagnosis
+    token = str(uuid.uuid4())
+    db.info['diagnosis_task_token'] = token
+    try:
+        response = _start_diagnosis(request, current_user, db)
+        db.commit()
+        response.update(get_diagnosis(response['id'], current_user, db))
+        return response
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        diagnosis_id = db.info.pop('initial_diagnosis_id', None)
+        db.info.pop('diagnosis_transaction', None)
+        db.info.pop('diagnosis_task_token', None)
+        if diagnosis_id:
+            db.query(Diagnosis).filter(Diagnosis.id == diagnosis_id, Diagnosis.task_token == token).update(
+                {Diagnosis.task_token: None, Diagnosis.task_started_at: None}, synchronize_session=False)
+            db.commit()
+        db.rollback()
+
+
+def _start_diagnosis(
     request: DiagnosisRequest,
     current_user: Annotated[dict, Depends(require_phone_verified)],
     db: Annotated[Session, Depends(get_db)]
@@ -690,6 +918,8 @@ def start_diagnosis(
     if not session or session.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    resolved_images = [owned_image_base64(value, db, current_user["id"], request.session_id)
+                       for value in request.images]
     # 创建诊断记录
     diagnosis = storage.create_diagnosis(
         session_id=request.session_id,
@@ -697,8 +927,15 @@ def start_diagnosis(
         crop=request.crop,
         symptoms=[request.symptoms],
         images=request.images,
+        conditions=request.conditions, medications=request.medications,
+        task_token=db.info["diagnosis_task_token"],
+        task_started_at=__import__("datetime").datetime.utcnow(),
         status="in_progress"
     )
+
+    diagnosis_id = diagnosis.id
+    db.info["initial_diagnosis_id"] = diagnosis_id
+    db.rollback()
 
     # 初始 RAG 检索(带重排序与引用)
     query = f"{request.crop} {request.symptoms}"
@@ -707,7 +944,7 @@ def start_diagnosis(
     # 获取候选病虫害
     candidates = []
     for d in retrieved_docs:
-        meta = d.get("metadata", {}) or {}
+        meta = d
         name = meta.get("pest_disease") or meta.get("title")
         if name:
             candidates.append({
@@ -728,21 +965,14 @@ def start_diagnosis(
     image_analysis_text = ""
     if request.images:
         try:
-            from app.services.ai.local_image import classify_image, confidence_level
-            cls = classify_image(request.images[0])
-            if cls.get("success"):
-                image_analysis_text = (
-                    f"本地视觉模型识别为 {cls.get('crop','')}/{cls.get('disease','')}，"
-                    f"置信度 {float(cls.get('confidence', 0)):.0%}({confidence_level(float(cls.get('confidence', 0)))})"
-                )
+            from app.services.ai.local_image import classify_image
+            summaries = []
+            for index, image in enumerate(resolved_images):
+                cls = classify_image(image)
+                summaries.append(f"图片{index + 1}: {json.dumps(cls, ensure_ascii=False)}")
+            image_analysis_text = "\n".join(summaries)
         except Exception as e:
             logger.warning("问诊本地图像分析失败: %s", e, exc_info=True)
-
-    storage.update_diagnosis(
-        diagnosis.id,
-        candidate_diseases=candidates,
-        image_analysis={"summary": image_analysis_text} if image_analysis_text else {},
-    )
 
     # AI 判断信息是否充分
     assessment = assess_diagnosis(
@@ -754,15 +984,20 @@ def start_diagnosis(
         image_analysis=image_analysis_text,
     )
 
-    if not assessment.get("sufficient"):
+    if assessment.get("sufficient") is not True:
         questions = assessment.get("questions") or [
             "病害主要出现在植株的哪个部位？（叶片、茎秆、果实、根系）",
             "病斑的颜色、形状、大小是怎样的？"
         ]
+        db.info['diagnosis_transaction'] = True
+        if not storage.update_unreviewed_diagnosis(diagnosis_id,
+                candidate_diseases=candidates, image_analysis={"summary": image_analysis_text},
+                status="need_more_info", questions=questions[:2], round=1):
+            raise HTTPException(status_code=409, detail="诊断任务已变化，请刷新")
         return {
             "success": True,
-            "id": diagnosis.id,
-            "diagnosis_id": diagnosis.id,
+            "id": diagnosis_id,
+            "diagnosis_id": diagnosis_id,
             "status": "need_more_info",
             "candidates": candidates,
             "questions": questions[:2],
@@ -783,7 +1018,9 @@ def start_diagnosis(
         candidate_diseases=candidates,
     )
 
-    confidence = float(assessment.get("confidence") or (candidates[0]["confidence"] if candidates else 0.3))
+    generated = bool(diagnosis_result)
+    final_status = "completed" if generated else "failed"
+    confidence = float(assessment["confidence"]) if assessment.get("confidence") is not None else 0.0
     if not diagnosis_result:
         if candidates:
             diagnosis_result = (
@@ -795,22 +1032,26 @@ def start_diagnosis(
 
     # 拆分「诊断结论 / 治疗方案 / 预防建议」，供结果页分段展示（拆不出则整段回退）
     sections = split_diagnosis_sections(diagnosis_result)
-    storage.update_diagnosis(
-        diagnosis.id,
+    db.info["diagnosis_transaction"] = True
+    saved = storage.update_unreviewed_diagnosis(
+        diagnosis_id,
+        candidate_diseases=candidates, image_analysis={"summary": image_analysis_text}, questions=[],
         final_diagnosis=sections["final_diagnosis"],
         treatment_advice=sections["treatment_advice"],
         prevention_advice=sections["prevention_advice"],
         confidence=confidence,
-        status="completed"
+        status=final_status
     )
 
+    if not saved:
+        raise HTTPException(status_code=409, detail="诊断任务已变化，请刷新")
     storage.add_message(
         request.session_id,
         "assistant",
         diagnosis_result,
         message_type="diagnosis",
         metadata={
-            "diagnosis_id": diagnosis.id,
+            "diagnosis_id": diagnosis_id,
             "candidates": candidates,
             "citations": citations,
             "retrieved_sources": [d["source"] for d in retrieved_docs],
@@ -820,9 +1061,9 @@ def start_diagnosis(
 
     return {
         "success": True,
-        "id": diagnosis.id,
-        "diagnosis_id": diagnosis.id,
-        "status": "completed",
+        "id": diagnosis_id,
+        "diagnosis_id": diagnosis_id,
+        "status": final_status,
         "diagnosis": diagnosis_result,
         "final_diagnosis": sections["final_diagnosis"],
         "treatment_advice": sections["treatment_advice"],
@@ -840,6 +1081,44 @@ def continue_diagnosis(
     current_user: Annotated[dict, Depends(require_phone_verified)],
     db: Annotated[Session, Depends(get_db)]
 ):
+    from app.models.db_models import Diagnosis
+    from sqlalchemy import or_
+    from datetime import datetime, timedelta
+    token = str(uuid.uuid4())
+    now = datetime.utcnow()
+    claimed = db.query(Diagnosis).filter(
+        Diagnosis.id == diagnosis_id, Diagnosis.user_id == current_user["id"],
+        or_(Diagnosis.task_token.is_(None), Diagnosis.task_started_at < now - timedelta(minutes=30)),
+    ).update({Diagnosis.task_token: token, Diagnosis.task_started_at: now}, synchronize_session=False)
+    db.commit()
+    if not claimed:
+        exists = db.query(Diagnosis.id).filter(Diagnosis.id == diagnosis_id,
+                                              Diagnosis.user_id == current_user["id"]).first()
+        db.rollback()
+        raise HTTPException(status_code=409 if exists else 404, detail="诊断正在处理中或不存在，请稍后刷新")
+    db.info['diagnosis_task_token'] = token
+    try:
+        response = _continue_diagnosis(diagnosis_id, request, current_user, db)
+        db.commit()
+        response.update(get_diagnosis(diagnosis_id, current_user, db))
+        return response
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.info.pop('diagnosis_transaction', None)
+        db.info.pop('diagnosis_task_token', None)
+        try:
+            db.query(Diagnosis).filter(Diagnosis.id == diagnosis_id, Diagnosis.task_token == token).update(
+                {Diagnosis.task_token: None, Diagnosis.task_started_at: None}, synchronize_session=False)
+            db.commit()
+        except SQLAlchemyError:
+            logger.exception("Releasing diagnosis task failed; lease will expire")
+        finally:
+            db.rollback()
+
+
+def _continue_diagnosis(diagnosis_id, request, current_user, db):
     """继续多轮问诊"""
     storage = StorageService(db)
 
@@ -847,11 +1126,35 @@ def continue_diagnosis(
     if not diagnosis or diagnosis.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Diagnosis not found")
 
+    if diagnosis.expert_reviewed or diagnosis.status == "reviewed":
+        raise HTTPException(status_code=409, detail="已复核诊断不可继续改写，请新建诊断")
+
+    if diagnosis.status in ("completed", "inconclusive"):
+        previous = next((m for m in reversed(storage.get_messages(diagnosis.session_id, limit=50))
+                         if (m.meta or {}).get('diagnosis_id') == diagnosis_id), None)
+        return {
+            'success': True, 'id': diagnosis_id, 'diagnosis_id': diagnosis_id,
+            'status': diagnosis.status,
+            'diagnosis': previous.content if previous else '\n\n'.join(filter(None, [
+                diagnosis.final_diagnosis, diagnosis.treatment_advice, diagnosis.prevention_advice])),
+            'final_diagnosis': diagnosis.final_diagnosis,
+            'treatment_advice': diagnosis.treatment_advice,
+            'prevention_advice': diagnosis.prevention_advice,
+            'candidates': diagnosis.candidate_diseases or [],
+            'citations': (previous.meta or {}).get('citations', []) if previous else [],
+            'confidence': diagnosis.confidence,
+        }
+
+    # Copy every needed value, then end the read transaction before retrieval/inference.
+    from types import SimpleNamespace
+    diagnosis = SimpleNamespace(**{column.name: getattr(diagnosis, column.name)
+                                  for column in diagnosis.__table__.columns})
+    db.rollback()
+
     # 添加用户补充信息
     symptoms = list(diagnosis.symptoms or [])
     if request.user_response.strip() and not request.skip:
         symptoms.append(request.user_response.strip())
-        storage.update_diagnosis(diagnosis_id, symptoms=symptoms)
 
     # 重新检索
     query = f"{diagnosis.crop} {' '.join(symptoms)}"
@@ -860,7 +1163,7 @@ def continue_diagnosis(
     # 更新候选
     candidates = list(diagnosis.candidate_diseases or [])
     for d in retrieved_docs:
-        meta = d.get("metadata", {}) or {}
+        meta = d
         name = meta.get("pest_disease") or meta.get("title")
         if name and all(c.get("name") != name for c in candidates):
             candidates.append({
@@ -873,12 +1176,18 @@ def continue_diagnosis(
     assessment = {"confidence": diagnosis.confidence} if request.skip else assess_diagnosis(
         crop=diagnosis.crop,
         symptoms=symptoms,
+        conditions=diagnosis.conditions or "", medications=diagnosis.medications or "",
+        image_analysis=(diagnosis.image_analysis or {}).get("summary", ""),
         retrieved_docs=retrieved_docs,
     )
 
     max_rounds = settings.DIAGNOSIS_MAX_ROUNDS
-    if not request.skip and not assessment.get("sufficient") and (max_rounds == 0 or len(symptoms) < max_rounds):
-        storage.update_diagnosis(diagnosis_id, candidate_diseases=candidates)
+    if not request.skip and assessment.get("sufficient") is not True and (max_rounds == 0 or len(symptoms) < max_rounds):
+        db.info['diagnosis_transaction'] = True
+        if not storage.update_unreviewed_diagnosis(diagnosis_id, symptoms=symptoms, candidate_diseases=candidates,
+                status="need_more_info", round=len(symptoms),
+                questions=(assessment.get("questions") or ["请补充更多症状细节。"])[:2]):
+            raise HTTPException(status_code=409, detail="诊断已发生变化，请刷新")
         return {
             "success": True,
             "id": diagnosis_id,
@@ -890,14 +1199,19 @@ def continue_diagnosis(
             "max_rounds": settings.DIAGNOSIS_MAX_ROUNDS,
         }
 
-    # 生成最终诊断
+    # A round limit (or skipped questions) does not establish sufficient evidence.
+    sufficient = assessment.get('sufficient') is True
     result = generate_diagnosis(
         crop=diagnosis.crop,
         symptoms=symptoms,
+        conditions=diagnosis.conditions or "", medications=diagnosis.medications or "",
+        image_analysis=(diagnosis.image_analysis or {}).get("summary", ""),
         retrieved_docs=retrieved_docs,
         candidate_diseases=candidates,
-    )
-    confidence = float(assessment.get("confidence") or (candidates[0]["confidence"] if candidates else 0.3))
+    ) if sufficient else "现有信息不足，暂时无法确定具体病虫害。建议补充清晰图片和关键症状，或咨询当地农技人员进行人工复核。"
+    generated = bool(result)
+    final_status = "completed" if sufficient and generated else ("failed" if sufficient else "inconclusive")
+    confidence = float(assessment["confidence"]) if assessment.get("confidence") is not None else 0.0
     if not result:
         if candidates:
             result = f"综合诊断：{candidates[0]['name']}\n可信度：{confidence:.0%}\n\n建议结合田间实际进一步确认。"
@@ -906,15 +1220,19 @@ def continue_diagnosis(
 
     # 拆分「诊断结论 / 治疗方案 / 预防建议」（拆不出则整段回退）
     sections = split_diagnosis_sections(result)
-    storage.update_diagnosis(
+    db.info['diagnosis_transaction'] = True
+    saved = storage.update_unreviewed_diagnosis(
         diagnosis_id,
+        symptoms=symptoms,
         final_diagnosis=sections["final_diagnosis"],
         treatment_advice=sections["treatment_advice"],
         prevention_advice=sections["prevention_advice"],
         confidence=confidence,
         candidate_diseases=candidates,
-        status="completed",
+        status=final_status, questions=[], round=len(symptoms),
     )
+    if not saved:
+        raise HTTPException(status_code=409, detail="该诊断已由专家复核，请刷新记录")
     storage.add_message(
         diagnosis.session_id,
         "assistant",
@@ -933,7 +1251,7 @@ def continue_diagnosis(
         "success": True,
         "id": diagnosis_id,
         "diagnosis_id": diagnosis_id,
-        "status": "completed",
+        "status": final_status,
         "diagnosis": result,
         "final_diagnosis": sections["final_diagnosis"],
         "treatment_advice": sections["treatment_advice"],
@@ -961,6 +1279,10 @@ def get_diagnosis(
         "crop": diagnosis.crop,
         "symptoms": diagnosis.symptoms,
         "images": diagnosis.images,
+        "conditions": diagnosis.conditions, "medications": diagnosis.medications,
+        "questions": diagnosis.questions or [], "round": diagnosis.round,
+        "max_rounds": settings.DIAGNOSIS_MAX_ROUNDS, "version": diagnosis.version,
+        "expert_notes": diagnosis.expert_notes,
         "image_analysis": diagnosis.image_analysis,
         "candidate_diseases": diagnosis.candidate_diseases,
         "final_diagnosis": diagnosis.final_diagnosis,

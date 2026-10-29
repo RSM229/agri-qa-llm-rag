@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.services.rag.evidence import evidence_reply, check_dose_answer, source_years
-from app.routers.chat import send_message, stream_message, ChatMessage, StreamChatRequest
+from app.routers.chat import _send_message as send_message, _stream_message as stream_message, ChatMessage, StreamChatRequest
 
 
 class EvidenceGateTests(unittest.TestCase):

@@ -153,3 +153,6 @@ evaluation/reports/
 
 # ASR 模型软链的历史残留（软链指向作者本机绝对路径，换机器即失效），非源码
 backend/app/data/
+
+# Deployment snapshots contain database dumps and private credentials.
+/backups/

@@ -1,19 +1,39 @@
 import uuid
 import json
+from functools import wraps
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, or_, and_
+from sqlalchemy import desc, or_, and_, func
 from app.models.db_models import (
     User, ChatSession, Message, Knowledge, KnowledgeChunk, KnowledgeVersion,
     Diagnosis, Feedback, UserSettings, FileMeta, SystemLog,
-    Favorite, KnowledgeSource, CaseRecord
+    Favorite, KnowledgeSource, CaseRecord, FileCleanup
 )
+
+
+def _serialize_knowledge_write(operation):
+    @wraps(operation)
+    def serialized(*args, **kwargs):
+        from app.services.rag.indexer import DEFAULT_PERSIST_DIR
+        from app.services.rag.vector_store import writer_lock
+        # Publication checks and pointer switching must not interleave with maintenance.
+        with writer_lock(DEFAULT_PERSIST_DIR):
+            return operation(*args, **kwargs)
+    return serialized
 
 
 class StorageService:
     def __init__(self, db: Session):
         self.db = db
+
+    def _commit(self):
+        if self.db.info.get('diagnosis_transaction'):
+            self.db.flush()
+        else:
+            self.db.commit()
 
     # User management
     def create_user(
@@ -75,8 +95,21 @@ class StorageService:
     def delete_user(self, username: str) -> bool:
         user = self.get_user_by_username(username)
         if user:
+            # Preserve shared knowledge and review history, removing only the account link.
+            self.db.add(SystemLog(id=str(uuid.uuid4()), level='info', module='auth',
+                message='删除账号，保留业务审核历史', details={
+                    'deleted_user_id': user.id, 'username': user.username, 'role': user.role}))
+            for model, field in ((Knowledge, Knowledge.created_by),
+                                 (Diagnosis, Diagnosis.expert_id),
+                                 (KnowledgeVersion, KnowledgeVersion.changed_by),
+                                 (CaseRecord, CaseRecord.created_by),
+                                 (KnowledgeSource, KnowledgeSource.created_by),
+                                 (SystemLog, SystemLog.user_id)):
+                self.db.query(model).filter(field == user.id).update({field: None}, synchronize_session=False)
+            self._queue_file_cleanup(self.db.query(FileMeta).filter(FileMeta.user_id == user.id).all())
             self.db.delete(user)
             self.db.commit()
+            self.retry_file_cleanup()
             return True
         return False
 
@@ -103,7 +136,7 @@ class StorageService:
         query = self.db.query(ChatSession).filter(ChatSession.user_id == user_id)
         if session_type:
             query = query.filter(ChatSession.session_type == session_type)
-        query = query.order_by(desc(ChatSession.updated_at))
+        query = query.order_by(desc(ChatSession.updated_at), desc(ChatSession.id))
         if skip:
             query = query.offset(skip)
         if limit:
@@ -132,8 +165,15 @@ class StorageService:
     def delete_session(self, session_id: str) -> bool:
         session = self.get_session(session_id)
         if session:
+            claimed = self.db.query(ChatSession).filter(ChatSession.id == session_id, or_(ChatSession.generation_token.is_(None), ChatSession.generation_started_at < datetime.utcnow() - timedelta(minutes=30))).update(
+                {ChatSession.generation_token: "deleting"}, synchronize_session=False)
+            if not claimed:
+                self.db.rollback()
+                raise HTTPException(409, "会话正在生成回答，请等待完成后删除")
+            self._queue_file_cleanup(self.db.query(FileMeta).filter(FileMeta.session_id == session_id).all())
             self.db.delete(session)
             self.db.commit()
+            self.retry_file_cleanup()
             return True
         return False
 
@@ -146,10 +186,25 @@ class StorageService:
         reasoning_content: Optional[str] = None,
         message_type: str = "text",
         images: Optional[List[str]] = None,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        message_id: Optional[str] = None,
+        generation_token: Optional[str] = None,
     ) -> Message:
+        session = self.get_session(session_id)
+        if session is None:
+            raise ValueError("Session not found")
+        # Allocate only while this generation still owns the lease (including after crash recovery).
+        query = self.db.query(ChatSession).filter(ChatSession.id == session_id)
+        if generation_token is not None:
+            query = query.filter(ChatSession.generation_token == generation_token)
+        if not query.update({ChatSession.next_message_seq: ChatSession.next_message_seq + 1}, synchronize_session=False):
+            self.db.rollback()
+            raise ValueError("Session deleted or generation lease expired")
+        self.db.refresh(session)
+        first_message = self.db.query(Message.id).filter(Message.session_id == session_id).first() is None
         message = Message(
-            id=str(uuid.uuid4()),
+            id=message_id or str(uuid.uuid4()),
+            sequence=session.next_message_seq,
             session_id=session_id,
             role=role,
             content=content,
@@ -159,22 +214,39 @@ class StorageService:
             meta=metadata or {}
         )
         self.db.add(message)
-        self.db.commit()
-        self.db.refresh(message)
-
-        # Update session title if first message
-        session = self.get_session(session_id)
-        if session and len(self.get_messages(session_id)) == 1:
+        session.updated_at = datetime.utcnow()
+        if first_message:
             session.title = content[:50] + ("..." if len(content) > 50 else "")
-            self.db.commit()
+        self._commit()
+        self.db.refresh(message)
 
         return message
 
-    def get_messages(self, session_id: str, limit: int = 0) -> List[Message]:
+    def get_messages(self, session_id: str, limit: int = 0, through_sequence: Optional[int] = None, before_sequence: Optional[int] = None) -> List[Message]:
         query = self.db.query(Message).filter(Message.session_id == session_id)
+        if before_sequence is not None:
+            query = query.filter(func.coalesce(Message.sequence, 0) < before_sequence)
+        if through_sequence is not None:
+            query = query.filter(or_(Message.sequence.is_(None), Message.sequence <= through_sequence))
         if limit > 0:
-            return list(reversed(query.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit).all()))
-        return query.order_by(Message.created_at, Message.id).all()
+            return list(reversed(query.order_by(func.coalesce(Message.sequence, 0).desc(), Message.created_at.desc(), Message.id.desc()).limit(limit).all()))
+        return query.order_by(func.coalesce(Message.sequence, 0), Message.created_at, Message.id).all()
+
+    def update_unreviewed_diagnosis(self, diagnosis_id: str, **values) -> bool:
+        values['version'] = Diagnosis.version + 1
+        query = self.db.query(Diagnosis).filter(
+            Diagnosis.id == diagnosis_id, Diagnosis.expert_reviewed.is_(False))
+        token = self.db.info.get('diagnosis_task_token')
+        if token:
+            query = query.filter(Diagnosis.task_token == token)
+            values.update(task_token=None, task_started_at=None)
+        count = query.update(values, synchronize_session=False)
+        if not count:
+            self.db.rollback()
+            return False
+        self._commit()
+        self.db.expire_all()
+        return True
 
     def get_message(self, message_id: str) -> Optional[Message]:
         return self.db.query(Message).filter(Message.id == message_id).first()
@@ -191,13 +263,17 @@ class StorageService:
 
     def delete_messages(self, session_id: str) -> bool:
         try:
+            self._queue_file_cleanup(self.db.query(FileMeta).filter(FileMeta.session_id == session_id, FileMeta.message_id.isnot(None)).all())
             self.db.query(Message).filter(Message.session_id == session_id).delete()
             self.db.commit()
+            self.retry_file_cleanup()
             return True
         except Exception:
+            self.db.rollback()
             return False
 
     # Knowledge management
+    @_serialize_knowledge_write
     def create_knowledge(self, **kwargs) -> Knowledge:
         knowledge = Knowledge(id=str(uuid.uuid4()), **kwargs)
         self.db.add(knowledge)
@@ -237,25 +313,33 @@ class StorageService:
             ))
         return query.order_by(desc(Knowledge.updated_at)).offset(skip).limit(limit).all()
 
+    @_serialize_knowledge_write
     def update_knowledge(self, knowledge_id: str, **kwargs) -> Optional[Knowledge]:
         knowledge = self.get_knowledge(knowledge_id)
-        if knowledge:
-            changed_by = kwargs.pop("changed_by", None)
-            self.db.add(KnowledgeVersion(
-                id=str(uuid.uuid4()), knowledge_id=knowledge.id,
-                version=knowledge.version or 1, title=knowledge.title,
-                content=knowledge.content, category=knowledge.category,
-                crop=knowledge.crop, pest_disease=knowledge.pest_disease,
-                source=knowledge.source, source_url=knowledge.source_url,
-                author=knowledge.author, status=knowledge.status, changed_by=changed_by,
-            ))
-            for key, value in kwargs.items():
-                if hasattr(knowledge, key):
-                    setattr(knowledge, key, value)
-            knowledge.version = (knowledge.version or 1) + 1
-            knowledge.updated_at = datetime.utcnow()
+        if knowledge is None:
+            return None
+        expected = kwargs.pop("expected_version", None)
+        expected = knowledge.version if expected is None else expected
+        changed_by = kwargs.pop("changed_by", None)
+        snapshot = {name: getattr(knowledge, name) for name in (
+            "title", "content", "category", "crop", "pest_disease", "source", "source_url", "author", "status")}
+        try:
+            count = self.db.query(Knowledge).filter(Knowledge.id == knowledge_id,
+                Knowledge.version == expected).update({**kwargs, "version": expected + 1,
+                "updated_at": datetime.utcnow()}, synchronize_session=False)
+            if count != 1:
+                self.db.rollback()
+                raise HTTPException(status_code=409, detail="知识已更新，请刷新后重试")
+            self.db.add(KnowledgeVersion(id=str(uuid.uuid4()), knowledge_id=knowledge_id,
+                version=expected, changed_by=changed_by, **snapshot))
             self.db.commit()
-            self.db.refresh(knowledge)
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise HTTPException(status_code=409, detail="知识版本冲突，请刷新后重试") from exc
+        except Exception:
+            self.db.rollback()
+            raise
+        self.db.refresh(knowledge)
         return knowledge
 
     def get_knowledge_versions(self, knowledge_id: str) -> List[KnowledgeVersion]:
@@ -266,6 +350,7 @@ class StorageService:
     def get_knowledge_version(self, version_id: str) -> Optional[KnowledgeVersion]:
         return self.db.query(KnowledgeVersion).filter(KnowledgeVersion.id == version_id).first()
 
+    @_serialize_knowledge_write
     def delete_knowledge(self, knowledge_id: str) -> bool:
         knowledge = self.get_knowledge(knowledge_id)
         if knowledge:
@@ -298,6 +383,7 @@ class StorageService:
             self.db.commit()
             return True
         except Exception:
+            self.db.rollback()
             return False
 
     # Diagnosis management
@@ -331,7 +417,7 @@ class StorageService:
             for key, value in kwargs.items():
                 if hasattr(diagnosis, key):
                     setattr(diagnosis, key, value)
-            self.db.commit()
+            self._commit()
             self.db.refresh(diagnosis)
         return diagnosis
 
@@ -347,20 +433,54 @@ class StorageService:
         return self.db.query(Feedback).filter(Feedback.id == feedback_id).first()
 
     def update_feedback(self, feedback_id: str, **kwargs) -> Optional[Feedback]:
+        """B7-6：带乐观锁与处理审计的反馈更新。
+
+        - ``expected_version`` 与实际版本不符时返回 None，由调用方转 409；
+        - 每次处理都向 ``meta['history']`` 追加一条审计记录（操作者/时间/新状态/回复）。
+        """
         feedback = self.get_feedback(feedback_id)
-        if feedback:
-            for key, value in kwargs.items():
-                if hasattr(feedback, key):
-                    setattr(feedback, key, value)
-            self.db.commit()
-            self.db.refresh(feedback)
+        if not feedback:
+            return None
+
+        expected_version = kwargs.pop("expected_version", None)
+        changed_by = kwargs.pop("changed_by", None)
+        if expected_version is not None and feedback.version != expected_version:
+            return None
+
+        new_status = kwargs.get("status")
+        new_reply = kwargs.get("reply")
+        if new_status is not None or new_reply is not None:
+            meta = dict(feedback.meta or {})
+            history = list(meta.get("history") or [])
+            history.append({
+                "at": datetime.utcnow().isoformat() + "+00:00",
+                "by": changed_by,
+                "status": new_status if new_status is not None else feedback.status,
+                "reply": new_reply if new_reply is not None else (feedback.reply or ""),
+            })
+            meta["history"] = history
+            feedback.meta = meta
+
+        for key, value in kwargs.items():
+            if value is not None and hasattr(feedback, key):
+                setattr(feedback, key, value)
+        feedback.version = (feedback.version or 0) + 1
+        self.db.commit()
+        self.db.refresh(feedback)
         return feedback
 
-    def get_feedback_list(self, session_id: Optional[str] = None) -> List[Feedback]:
+    def get_feedback_list(self, session_id: Optional[str] = None, user_id: Optional[str] = None,
+                          skip: int = 0, limit: Optional[int] = None) -> List[Feedback]:
+        """B7-4：支持按用户/会话在数据库层过滤，避免全表加载后再用 Python 过滤。"""
         query = self.db.query(Feedback)
         if session_id:
             query = query.filter(Feedback.session_id == session_id)
-        return query.order_by(desc(Feedback.created_at)).all()
+        if user_id:
+            query = query.filter(Feedback.user_id == user_id)
+        query = query.order_by(desc(Feedback.created_at))
+        if limit is not None:
+            query = query.offset(skip).limit(limit)
+        return query.all()
 
     # User settings
     def get_user_settings(self, user_id: str) -> Dict:
@@ -399,23 +519,57 @@ class StorageService:
         file_meta = self.get_file_meta(file_id)
         if not file_meta:
             return False
+        self._queue_file_cleanup([file_meta])
         self.db.delete(file_meta)
         self.db.commit()
+        self.retry_file_cleanup()
         return True
+
+    def _queue_file_cleanup(self, files):
+        for file in files:
+            self.db.add(FileCleanup(id=str(uuid.uuid4()), filename=file.filename))
+
+    def retry_file_cleanup(self, limit=100):
+        from pathlib import Path
+        from app.config import settings
+        root = Path(settings.UPLOAD_DIR).resolve()
+        for item in self.db.query(FileCleanup).limit(limit).all():
+            path = (root / item.filename).resolve()
+            if path.parent != root:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue  # Leave queue entry for the next maintenance run.
+            self.db.delete(item)
+        self.db.commit()
 
     # Favorites
     def create_favorite(self, **kwargs) -> Favorite:
         favorite = Favorite(id=str(uuid.uuid4()), **kwargs)
         self.db.add(favorite)
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            existing = self.get_favorite_by_item(kwargs["user_id"], kwargs["item_type"], kwargs.get("item_id"))
+            if existing is None:
+                raise
+            return existing
         self.db.refresh(favorite)
         return favorite
 
-    def get_favorites(self, user_id: str, item_type: Optional[str] = None) -> List[Favorite]:
+    def get_favorites(self, user_id: str, item_type: Optional[str] = None,
+                      skip: int = 0, limit: int = 50) -> List[Favorite]:
+        # B7-11：分页读取，避免一次性加载全部收藏。
         query = self.db.query(Favorite).filter(Favorite.user_id == user_id)
         if item_type:
             query = query.filter(Favorite.item_type == item_type)
-        return query.order_by(desc(Favorite.created_at)).all()
+        return query.order_by(desc(Favorite.created_at)).offset(skip).limit(limit).all()
+
+    def count_favorites(self, user_id: str) -> int:
+        """B7-11：用于累计配额检查。"""
+        return self.db.query(func.count(Favorite.id)).filter(Favorite.user_id == user_id).scalar() or 0
 
     def get_favorite_by_item(self, user_id: str, item_type: str, item_id: str) -> Optional[Favorite]:
         return self.db.query(Favorite).filter(

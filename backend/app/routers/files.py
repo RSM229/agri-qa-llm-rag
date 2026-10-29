@@ -1,14 +1,14 @@
 import os
 import uuid
 from typing import Annotated
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.routers.auth import get_current_active_user
+from app.routers.auth import get_current_active_user, get_optional_user, oauth2_scheme_optional
 from app.services.storage_service import StorageService
 from app.config import settings
-from app.utils import read_upload_capped, servable_media_type, sniff_image
+from app.utils import read_upload_capped, servable_media_type, sniff_image, validate_image_base64
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -41,16 +41,34 @@ async def upload_file(
     if hit is None:
         raise HTTPException(status_code=415, detail="仅支持 JPG、PNG、WEBP 或 GIF 图片")
     file_ext, sniffed_type = hit
+    import base64
+    try:
+        validate_image_base64(base64.b64encode(content).decode("ascii"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    from app.services.auth_state import consume_budgets
+    consume_budgets(db, [("upload:" + current_user["id"], settings.UPLOAD_MAX_PER_MINUTE, 60)])
+
+    from app.models.db_models import User, FileMeta
+    from sqlalchemy import func, cast, BigInteger
+    # The user-row write serializes quota checks and reservation across workers on SQLite/MySQL.
+    db.query(User).filter(User.id == current_user["id"]).update({User.id: User.id}, synchronize_session=False)
+    count, used = db.query(func.count(FileMeta.id), func.coalesce(func.sum(cast(FileMeta.file_size, BigInteger)), 0)).filter(
+        FileMeta.user_id == current_user["id"]).one()
+    if (count >= settings.UPLOAD_MAX_FILES_PER_USER or used + len(content) > settings.UPLOAD_MAX_BYTES_PER_USER):
+        db.rollback()
+        raise HTTPException(status_code=429, detail="上传数量、容量或频率超限，请清理文件或稍后重试")
+
 
     # 保存文件
     new_filename = f"{uuid.uuid4()}{file_ext}"
     file_path = os.path.join(settings.UPLOAD_DIR, new_filename)
 
-    with open(file_path, "wb") as f:
-        f.write(content)
-
     # 记录文件元数据
     try:
+        with open(file_path, "wb") as f:
+            f.write(content)
         file_meta = storage.create_file_meta(
             user_id=current_user["id"],
             session_id=session_id or None,
@@ -61,6 +79,7 @@ async def upload_file(
             file_path=file_path
         )
     except Exception:
+        db.rollback()
         # 元数据写入失败时回收已落盘文件，避免留下无法管理的孤儿文件。
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -75,20 +94,33 @@ async def upload_file(
     }
 
 
-@router.get("/{filename}")
-def get_file(filename: str):
-    """按文件名回放图片/音频。
+async def media_user(request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    token: Annotated[str | None, Depends(oauth2_scheme_optional)]):
+    return await get_optional_user(token or request.cookies.get("media_access"), db)
 
-    这里不能加 Bearer 鉴权：`<img src>`、`<audio src>` 不会携带 Authorization 头，
-    加了整站图片就全白。改为「只回放白名单类型 + 强制声明内容类型 + nosniff」：
-    文件名是 UUID 不可枚举，且历史上传的非图片文件（.txt/.json 等）从此一律 404。
-    """
+
+@router.get("/{filename}")
+def get_file(filename: str, db: Annotated[Session, Depends(get_db)],
+             current_user: Annotated[dict | None, Depends(media_user)] = None):
+    """Private media requires authenticated ownership; published case media is public."""
     safe_name = os.path.basename(filename)
     if safe_name != filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
     media_type = servable_media_type(os.path.splitext(safe_name)[1])
     if media_type is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    from app.models.db_models import FileMeta, CaseRecord
+    metadata = db.query(FileMeta).filter(FileMeta.filename == safe_name).first()
+    if metadata is None:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    public = any(f"/api/files/{safe_name}" in (case.images or []) for case in
+                 db.query(CaseRecord).filter(CaseRecord.status == "published").all())
+    if not public and (not current_user or (metadata.user_id != current_user["id"]
+                       and current_user.get("role") not in ("expert", "admin"))):
         raise HTTPException(status_code=404, detail="File not found")
 
     file_path = os.path.join(settings.UPLOAD_DIR, safe_name)
@@ -104,7 +136,7 @@ def get_file(filename: str):
             # 万一被直接导航打开，也禁用脚本与插件
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Content-Disposition": f'inline; filename="{safe_name}"',
-            "Cache-Control": "private, max-age=86400",
+            "Cache-Control": "no-store",
         },
     )
 
@@ -119,10 +151,6 @@ def delete_file(
     file_meta = storage.get_file_meta(file_id)
     if not file_meta or file_meta.user_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="File not found")
-
-    # 删除物理文件
-    if file_meta.file_path and os.path.exists(file_meta.file_path):
-        os.remove(file_meta.file_path)
 
     storage.delete_file_meta(file_id)
     return {"success": True, "message": "File deleted"}

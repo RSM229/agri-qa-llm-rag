@@ -2,28 +2,65 @@
 # torch 必须在任何 sklearn 导入前完成加载, 因此放在最先 import。
 import os  # noqa: E402
 import logging  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
 
 try:
     import torch  # noqa: F401
 except Exception:  # pragma: no cover
     pass
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from app.database import engine, TEST_CONNECTION, init_db
+from app.database import engine
 from app.models import db_models
 from app.routers import (
     auth, sessions, chat, knowledge, files,
     feedback, favorites, expert, cases, admin,
 )
 from app.config import settings
+from app.services.inference_guard import InferenceGuardMiddleware
 
 logger = logging.getLogger(__name__)
 
-# 创建数据库表
-init_db()
 
-app = FastAPI(title="AI赋农——面向农业病虫害的 RAG 智能问答与辅助诊断平台", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """启动钩子：后台预热本地 ASR。
+
+    粤语 SenseVoice 权重 2.7GB，容器内冷启动实测 141.9s（含一次真推理共 216.5s）。
+    _load_engine 是懒加载，不预热的话这段耗时全落在用户第一次语音请求上。
+    超时口径按端分开：Web（axios INFERENCE_TIMEOUT=600s）扛得住；小程序
+    wx.uploadFile 默认 60s（app.json 未配 networkTimeout）扛不住，表现为
+    "识别失败"——和语音功能坏掉没区别。预热走守护线程，服务立即可用，
+    进度由 /api/health 的 local.asr.warmup 暴露。
+    """
+    try:
+        if settings.LOCAL_ASR_WARMUP:
+            from app.services.ai.local_asr import warmup_async
+
+            started = warmup_async(settings.LOCAL_ASR_WARMUP_DIALECT)
+            logger.info(
+                "本地 ASR 后台预热已启动（dialect=%s, started=%s）",
+                settings.LOCAL_ASR_WARMUP_DIALECT, started,
+            )
+    except Exception as exc:  # 预热失败不能拖垮服务启动
+        logger.warning("本地 ASR 预热启动失败：%s", exc)
+    yield
+
+
+# Schema changes are run explicitly with python -m app.database.
+
+app = FastAPI(
+    title="AI赋农——面向农业病虫害的 RAG 智能问答与辅助诊断平台",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    InferenceGuardMiddleware,
+    max_concurrent=settings.INFERENCE_MAX_CONCURRENT,
+    max_body_bytes=settings.MAX_CHAT_REQUEST_SIZE,
+    max_import_bytes=settings.MAX_KNOWLEDGE_IMPORT_SIZE + 64 * 1024,
+)
 
 # CORS 配置
 # 认证走 Authorization: Bearer（无 Cookie），因此不需要 allow_credentials。
@@ -42,6 +79,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.middleware("http")
+async def media_cookie(request, call_next):
+    response = await call_next(request)
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer ") and response.status_code < 400:
+        # Cookie grants only media access and is revalidated against revocation/account state on every read.
+        response.set_cookie("media_access", authorization[7:], httponly=True,
+            secure=request.url.scheme == "https", samesite="strict", path="/api/files", max_age=3600)
+    return response
+
+
 # 创建上传目录
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 
@@ -58,7 +106,45 @@ app.include_router(cases.router)
 app.include_router(admin.router)
 
 
+import threading
+_health_lock = threading.Lock()
+_health_cache = []
+
+
 @app.get("/api/health")
+@app.get("/api/health/live")
+def liveness():
+    return {"status": "ok"}
+
+
+@app.get("/api/health/ready")
+def readiness():
+    from sqlalchemy import text
+    from fastapi.responses import JSONResponse
+    import httpx
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+            connection.execute(text("SELECT version FROM schema_migrations WHERE version = '006_registration_invitations'" )).one()
+        # The provider manager always uses local Ollama as the default, even with cloud fallback enabled.
+        with httpx.Client(timeout=3.0) as client:
+            response = client.get(settings.OLLAMA_BASE_URL.rstrip("/") + "/api/tags")
+            response.raise_for_status()
+            names = {m.get("name") for m in response.json().get("models", [])}
+            if settings.OLLAMA_DEFAULT_MODEL not in names:
+                raise RuntimeError("Default text model unavailable")
+        if settings.RAG_ENABLED:
+            # Reuse the retriever's process cache instead of reading the index for every probe.
+            from app.services.rag.retriever import get_store
+            store, model = get_store(settings.RAG_PERSIST_DIR, settings.RAG_EMBED_MODEL)
+            if model is None or store is None or not store.count() or store._vectors is None:
+                raise RuntimeError("RAG unavailable")
+        return {"status": "ready"}
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "not_ready"})
+
+
+@app.get("/api/health/details", dependencies=[Depends(auth.require_role(["admin"]))])
 def health_check():
     """健康检查。
 
@@ -66,12 +152,31 @@ def health_check():
     便于区分「服务活着」与「能力可用」——此前踩过 rag_enabled 报 true 但检索实际
     静默降级的坑，这里把本地依赖的真实可用性一并暴露出来。
     """
+    import time
+    with _health_lock:
+        if _health_cache and time.monotonic() - _health_cache[0] < 30:
+            return _health_cache[1]
+        result = _health_details()
+        _health_cache[:] = [time.monotonic(), result]
+        return result
+
+
+def _health_details():
+    from sqlalchemy import text
+    database_available = False
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        database_available = True
+    except Exception:
+        logger.warning("Database health probe failed")
     local_status = {}
     try:
-        from app.services.ai.ollama import OllamaProvider
-
-        provider = OllamaProvider()
-        models = provider.list_models()
+        import httpx
+        with httpx.Client(timeout=3.0) as client:
+            response = client.get(settings.OLLAMA_BASE_URL.rstrip("/") + "/api/tags")
+            response.raise_for_status()
+            models = [item["name"] for item in response.json().get("models", [])]
         local_status = {
             "ollama_url": settings.OLLAMA_BASE_URL,
             "ollama_available": bool(models),
@@ -97,8 +202,7 @@ def health_check():
 
     # RAG 索引真实可用性校验：rag_enabled 只是配置开关，不保证索引真的加载成功
     # （例如向量库目录被空挂载覆盖时，配置仍为真，但检索会静默退化成纯大模型回答）。
-    # 这里直接探测索引文件，把"假健康"暴露出来。LocalVectorStore 构造只做文件读取，
-    # 不加载 torch/sentence-transformers，对 health 路径零额外开销。
+    # 复用检索器缓存，索引换代时刷新；详细诊断整体缓存 30 秒。
     rag_status = {
         "enabled": settings.RAG_ENABLED,
         "index_loaded": False,
@@ -108,11 +212,12 @@ def health_check():
     if settings.RAG_ENABLED:
         try:
             from app.services.rag.indexer import DEFAULT_PERSIST_DIR, EMBED_MODEL
-            from app.services.rag.vector_store import LocalVectorStore, active_directory
+            from app.services.rag.vector_store import active_directory
             persist_dir = settings.RAG_PERSIST_DIR or DEFAULT_PERSIST_DIR
             embed_model = settings.RAG_EMBED_MODEL or EMBED_MODEL
             active = active_directory(persist_dir)
-            store = LocalVectorStore(active, embed_model)
+            from app.services.rag.retriever import get_store
+            store, _ = get_store(persist_dir, embed_model)
             rag_status["index_dir"] = active
             rag_status["document_count"] = store.count()
             rag_status["index_loaded"] = store.count() > 0 and store._vectors is not None
@@ -141,12 +246,13 @@ def health_check():
 
     return {
         "status": "ok",
-        "mysql": TEST_CONNECTION,
-        "storage": "mysql" if TEST_CONNECTION else "sqlite",
+        "mysql": database_available and engine.dialect.name == "mysql",
+        "database_available": database_available,
+        "storage": engine.dialect.name,
         "local_only": settings.LOCAL_ONLY,
         "cloud_api_allowed": settings.ALLOW_CLOUD_API and not settings.LOCAL_ONLY,
         "providers": {
-            "local": True,
+            "local": bool(local_status.get("ollama_available")),
             "deepseek": bool(settings.DEEPSEEK_API_KEY) and settings.ALLOW_CLOUD_API and not settings.LOCAL_ONLY,
             "tongyi": bool(settings.DASHSCOPE_API_KEY) and settings.ALLOW_CLOUD_API and not settings.LOCAL_ONLY,
             "zhipu": bool(settings.ZHIPU_API_KEY) and settings.ALLOW_CLOUD_API and not settings.LOCAL_ONLY,

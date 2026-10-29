@@ -1,4 +1,4 @@
-"""数据库连接与轻量迁移。
+"""数据库连接；迁移只通过独立命令执行。
 
 连接策略（重要）：
 - ``USE_MYSQL=true`` 时以 MySQL 为唯一数据源。连不上会按配置重试；重试仍失败
@@ -14,7 +14,7 @@ docker healthcheck（``mysqladmin ping -h localhost`` 走 socket）已经通过�
 import logging
 import time
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, text, event, URL
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
@@ -24,11 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 def _make_mysql_engine():
-    url = (
-        f"mysql+mysqlconnector://{settings.MYSQL_USER}:{settings.MYSQL_PASSWORD}"
-        f"@{settings.MYSQL_HOST}:{settings.MYSQL_PORT}/{settings.MYSQL_DATABASE}"
-    )
-    return create_engine(url, pool_pre_ping=True)
+    url = URL.create("mysql+mysqlconnector", username=settings.MYSQL_USER,
+                     password=settings.MYSQL_PASSWORD, host=settings.MYSQL_HOST,
+                     port=settings.MYSQL_PORT, database=settings.MYSQL_DATABASE)
+    return create_engine(url, pool_pre_ping=True, connect_args={"connection_timeout": 5})
 
 
 def _connect_mysql_with_retry():
@@ -79,6 +78,14 @@ else:
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+
+def enable_sqlite_foreign_keys(connection, record):
+    connection.execute("PRAGMA foreign_keys=ON")
+
+
+if engine.dialect.name == "sqlite":
+    event.listen(engine, "connect", enable_sqlite_foreign_keys)
+
 Base = declarative_base()
 
 
@@ -121,7 +128,7 @@ def _migrate_users_wechat_openid(inspector):
     logger.info("已为 users 表补充 wechat_openid 列（%s）", engine.dialect.name)
 
 
-def init_db():
+def _upgrade_legacy_schema():
     Base.metadata.create_all(bind=engine)
     # create_all 不会为已有数据库补列；轻量迁移保证旧项目可直接升级。
     inspector = inspect(engine)
@@ -139,13 +146,43 @@ def init_db():
                     connection.execute(text(statement))
 
     _migrate_users_wechat_openid(inspector)
+    additions = {
+        "chat_sessions": {"next_message_seq": "INTEGER NOT NULL DEFAULT 0"},
+        "messages": {"sequence": "INTEGER"},
+        "diagnosis": {"ai_diagnosis": "TEXT"},
+        "case_records": {"review_key": "VARCHAR(36)"},
+    }
+    with engine.begin() as connection:
+        for table, fields in additions.items():
+            if table not in inspector.get_table_names():
+                continue
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            for name, kind in fields.items():
+                if name not in columns:
+                    connection.execute(text(f"ALTER TABLE `{table}` ADD COLUMN `{name}` {kind}"))
+                    if name == "review_key":
+                        connection.execute(text("CREATE UNIQUE INDEX ix_case_review_key ON case_records (review_key)"))
+    if "users" in inspector.get_table_names():
+        columns = {column["name"] for column in inspector.get_columns("users")}
+        if "auth_version" not in columns:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0"))
 
     # 旧版本将 AI 诊断结果限制为 VARCHAR(200)，实际 Markdown 结果可能更长。
     # 迁移只针对已存在的 diagnosis 表，避免影响首次建库。
-    if "diagnosis" in inspector.get_table_names():
-        with engine.begin() as connection:
-            if engine.dialect.name == "mysql":
+    if "diagnosis" in inspector.get_table_names() and engine.dialect.name == "mysql":
+        final_type = next(column["type"] for column in inspector.get_columns("diagnosis")
+                          if column["name"] == "final_diagnosis")
+        if str(final_type).upper() != "TEXT":
+            with engine.begin() as connection:
                 connection.execute(text("ALTER TABLE diagnosis MODIFY COLUMN final_diagnosis TEXT"))
-            elif engine.dialect.name == "sqlite":
-                # SQLite 的 TEXT/VARCHAR 均不强制长度，无需执行迁移。
-                pass
+
+
+def init_db():
+    """Explicit migration entrypoint; never called by application startup."""
+    from app.migrations import upgrade
+    upgrade()
+
+
+if __name__ == "__main__":
+    init_db()

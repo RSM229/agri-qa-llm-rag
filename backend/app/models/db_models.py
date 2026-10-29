@@ -1,6 +1,9 @@
-from sqlalchemy import Column, String, Text, DateTime, JSON, ForeignKey, Integer, Boolean, Float
+from sqlalchemy import Column, String, Text, DateTime, JSON, ForeignKey, Integer, Boolean, Float, UniqueConstraint, Index
 from sqlalchemy.sql import func
 from app.database import Base
+
+# JSON values are replaced as a whole on updates; nested in-place edits require
+# explicit reassignment (or flag_modified). Callable defaults avoid shared objects.
 
 
 class User(Base):
@@ -9,40 +12,48 @@ class User(Base):
     id = Column(String(36), primary_key=True, index=True)
     username = Column(String(50), unique=True, index=True, nullable=False)
     password_hash = Column(String(255), nullable=False)
+    auth_version = Column(Integer, nullable=False, default=0, server_default="0")
     email = Column(String(255), unique=True, index=True, nullable=True)
     phone = Column(String(20), unique=True, index=True, nullable=True)
     wechat_openid = Column(String(100), unique=True, index=True, nullable=True)
     role = Column(String(20), default="user")  # user, expert, admin
     avatar = Column(String(500))
     region = Column(String(100))
-    crops = Column(JSON, default=[])
+    crops = Column(JSON, default=list)
     created_at = Column(DateTime, default=func.current_timestamp())
     updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
 
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
+    __table_args__ = (Index("ix_sessions_user_updated", "user_id", "updated_at", "id"),
+        Index("ix_sessions_user_type_updated", "user_id", "session_type", "updated_at", "id"),)
 
     id = Column(String(36), primary_key=True, index=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     title = Column(String(200), default="新会话")
     session_type = Column(String(20), default="chat")  # chat, diagnosis, image
     status = Column(String(20), default="active")  # active, completed, archived
+    generation_token = Column(String(36), nullable=True)
+    generation_started_at = Column(DateTime, nullable=True)
+    next_message_seq = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, default=func.current_timestamp())
     updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
 
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (Index("ix_messages_session_sequence", "session_id", "sequence", "created_at", "id"),)
 
     id = Column(String(36), primary_key=True, index=True)
+    sequence = Column(Integer, nullable=True)
     session_id = Column(String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
     role = Column(String(20), nullable=False)  # user, assistant, system
     content = Column(Text, nullable=False)
     reasoning_content = Column(Text)
     message_type = Column(String(20), default="text")  # text, image, audio, diagnosis
-    images = Column(JSON, default=[])
-    meta = Column("metadata", JSON, default={})  # citations, confidence, sources
+    images = Column(JSON, default=list)
+    meta = Column("metadata", JSON, default=dict)  # citations, confidence, sources
     created_at = Column(DateTime, default=func.current_timestamp())
 
 
@@ -69,6 +80,7 @@ class Knowledge(Base):
 class KnowledgeVersion(Base):
     """知识条目历史快照，用于审核追溯和必要时恢复内容。"""
     __tablename__ = "knowledge_versions"
+    __table_args__ = (UniqueConstraint("knowledge_id", "version", name="uq_knowledge_version"),)
 
     id = Column(String(36), primary_key=True, index=True)
     knowledge_id = Column(String(36), ForeignKey("knowledge.id", ondelete="CASCADE"), nullable=False)
@@ -94,7 +106,7 @@ class KnowledgeChunk(Base):
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
     embedding = Column(Text)  # Store as JSON string
-    meta = Column("metadata", JSON, default={})
+    meta = Column("metadata", JSON, default=dict)
     created_at = Column(DateTime, default=func.current_timestamp())
 
 
@@ -105,12 +117,20 @@ class Diagnosis(Base):
     session_id = Column(String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     crop = Column(String(100))
-    symptoms = Column(JSON, default=[])  # User described symptoms
-    images = Column(JSON, default=[])  # Uploaded images
-    image_analysis = Column(JSON, default={})  # Vision model results
-    candidate_diseases = Column(JSON, default=[])  # Candidate diseases with confidence
+    symptoms = Column(JSON, default=list)  # User described symptoms
+    images = Column(JSON, default=list)  # Uploaded images
+    conditions = Column(Text, default="")
+    medications = Column(Text, default="")
+    questions = Column(JSON, default=list)
+    round = Column(Integer, default=1)
+    version = Column(Integer, nullable=False, default=1)
+    image_analysis = Column(JSON, default=dict)  # Vision model results
+    candidate_diseases = Column(JSON, default=list)  # Candidate diseases with confidence
     # AI 综合诊断可能包含较长的 Markdown 诊断与建议。
     final_diagnosis = Column(Text)
+    task_token = Column(String(36), nullable=True)
+    task_started_at = Column(DateTime, nullable=True)
+    ai_diagnosis = Column(Text)  # 专家首次审核前的不可变初诊快照
     confidence = Column(Float)  # 0-1
     treatment_advice = Column(Text)
     prevention_advice = Column(Text)
@@ -143,7 +163,7 @@ class UserSettings(Base):
 
     id = Column(String(36), primary_key=True, index=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False)
-    settings = Column(JSON, default={})
+    settings = Column(JSON, default=dict)
     created_at = Column(DateTime, default=func.current_timestamp())
     updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
 
@@ -170,7 +190,7 @@ class SystemLog(Base):
     level = Column(String(20))  # info, warning, error
     module = Column(String(50))
     message = Column(Text)
-    details = Column(JSON, default={})
+    details = Column(JSON, default=dict)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"))
     created_at = Column(DateTime, default=func.current_timestamp())
 
@@ -178,6 +198,9 @@ class SystemLog(Base):
 class Favorite(Base):
     """用户收藏:常见病虫害、重要回答、防治知识。"""
     __tablename__ = "favorites"
+    __table_args__ = (UniqueConstraint("user_id", "item_type", "item_id", name="uq_favorite_item"),
+        Index("ix_favorites_user_created", "user_id", "created_at"),
+        Index("ix_favorites_user_type_created", "user_id", "item_type", "created_at"),)
 
     id = Column(String(36), primary_key=True, index=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
@@ -185,7 +208,7 @@ class Favorite(Base):
     item_id = Column(String(36))
     title = Column(String(200))
     content = Column(Text)
-    meta = Column("metadata", JSON, default={})
+    meta = Column("metadata", JSON, default=dict)
     created_at = Column(DateTime, default=func.current_timestamp())
 
 
@@ -210,10 +233,11 @@ class CaseRecord(Base):
 
     id = Column(String(36), primary_key=True, index=True)
     source_diagnosis_id = Column(String(36), ForeignKey("diagnosis.id", ondelete="SET NULL"))
+    review_key = Column(String(36), unique=True, nullable=True)
     question = Column(Text)
     crop = Column(String(100))
-    images = Column(JSON, default=[])
-    symptoms = Column(JSON, default=[])
+    images = Column(JSON, default=list)
+    symptoms = Column(JSON, default=list)
     ai_diagnosis = Column(Text)
     expert_diagnosis = Column(Text)
     final_result = Column(Text)
@@ -222,3 +246,55 @@ class CaseRecord(Base):
     created_by = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"))
     created_at = Column(DateTime, default=func.current_timestamp())
     updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
+
+
+class FileCleanup(Base):
+    """Durable deletion queue; intentionally independent of parent foreign keys."""
+    __tablename__ = "file_cleanup"
+    id = Column(String(36), primary_key=True)
+    filename = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=func.current_timestamp())
+
+
+class AuthBudget(Base):
+    __tablename__ = "auth_budgets"
+    key = Column(String(64), primary_key=True)
+    hits = Column(Integer, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class SmsChallenge(Base):
+    __tablename__ = "sms_challenges"
+    key = Column(String(64), primary_key=True)
+    code_hash = Column(String(64), nullable=False)
+    delivery_token = Column(String(36), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    sent_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class RevokedToken(Base):
+    __tablename__ = "revoked_tokens"
+    digest = Column(String(64), primary_key=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class ChatTurn(Base):
+    __tablename__ = "chat_turns"
+    __table_args__ = (UniqueConstraint("session_id", "request_id", name="uq_chat_turn_request"),)
+    id = Column(String(36), primary_key=True)
+    session_id = Column(String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    request_id = Column(String(36), nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="running")
+    result = Column(JSON, nullable=True)
+
+
+class RegistrationInvitation(Base):
+    __tablename__ = "registration_invitations"
+    digest = Column(String(64), primary_key=True)
+    username = Column(String(50), nullable=False)
+    email = Column(String(255), nullable=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    consumed_at = Column(DateTime, nullable=True)
