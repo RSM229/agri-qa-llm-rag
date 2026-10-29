@@ -15,11 +15,12 @@
 对外主入口是 :func:`chunk_document`，``_split_paragraphs`` 保留为兼容包装。
 """
 import re
+from app.config import settings
 from typing import Dict, List, Optional, Tuple
 
-CHUNK_SIZE = 480
+CHUNK_SIZE = settings.RAG_CHUNK_SIZE
 MIN_CHUNK = 160
-CHUNK_OVERLAP = 60
+CHUNK_OVERLAP = settings.RAG_CHUNK_OVERLAP
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s*(\S.*?)\s*#*\s*$")
 # 中文句末标点后切句；右引号/右括号紧跟时不切，避免切断引用
@@ -189,6 +190,8 @@ def chunk_document(
 
     返回 ``[{"text": 注入上下文后的块文本, "heading": 章节路径}, ...]``。
     """
+    if max_len <= 0 or not 0 <= overlap < max_len:
+        raise ValueError('Chunk overlap must be smaller than chunk size')
     results: List[Dict[str, str]] = []
     for heading, body in split_sections(text):
         blocks = _split_blocks(body)
@@ -207,7 +210,10 @@ def chunk_document(
                     ctx.append(heading)
                 if ctx:
                     prefix = "｜".join(ctx) + "\n"
-            results.append({"text": prefix + chunk, "heading": heading})
+            # Account for the prefix and overlap/merge expansion in the final text.
+            prefix = prefix[:max_len // 3]
+            for piece in _split_long_block(chunk, max_len - len(prefix)):
+                results.append({"text": prefix + piece, "heading": heading})
     return results
 
 

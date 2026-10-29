@@ -10,8 +10,21 @@ from typing import Dict, Any, List, Optional
 from app.services.ai.manager import get_sync_manager
 from app.services.rag.prompt import build_rag_context, DIAGNOSIS_SYSTEM_PROMPT_TEMPLATE
 from app.config import settings
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError
+from app.services.rag.prompt import UNTRUSTED_DATA_RULE, visible_documents
+from app.services.rag.evidence import check_dose_answer
+from app.services.rag.references import format_references
 
 logger = logging.getLogger(__name__)
+
+
+class DiagnosisAssessment(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    sufficient: StrictBool
+    questions: List[StrictStr] = Field(max_length=3)
+    preliminary_diagnosis: StrictStr
+    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
+    reason: StrictStr
 
 
 _ASSESS_SYSTEM = """你是"AI赋农"的农业病虫害智能问诊助手。请根据已知信息判断是否足以给出辅助判断。
@@ -71,13 +84,14 @@ def assess_diagnosis(
         f"图片分析: {image_analysis or '无'}\n\n"
         f"参考知识:\n{context}"
     )
-    raw = _call_llm([{"role": "user", "content": user_prompt}], _ASSESS_SYSTEM,
+    raw = _call_llm([{"role": "user", "content": user_prompt}], _ASSESS_SYSTEM + UNTRUSTED_DATA_RULE,
                     max_tokens=300 if settings.LOCAL_ONLY else 1200)
     parsed = _extract_json(raw) if raw else None
     if parsed:
-        parsed.setdefault("questions", [])
-        parsed.setdefault("sufficient", bool(parsed.get("preliminary_diagnosis")))
-        return parsed
+        try:
+            return DiagnosisAssessment.model_validate(parsed).model_dump()
+        except ValidationError:
+            logger.warning('诊断充分度输出不符合 schema，采用保守路径')
 
     # 启发式回退
     missing_symptoms = not symptoms or sum(len(s or "") for s in symptoms) < 15
@@ -88,11 +102,11 @@ def assess_diagnosis(
         questions.append("请问叶片/果实/茎秆具体表现是什么？（如发黄、斑点、卷曲、霉层等）")
     questions.append("最近田间温湿度如何？是否连续阴雨或高湿？")
     return {
-        "sufficient": bool(crop) and not missing_symptoms,
+        "sufficient": False,
         "questions": questions[:3],
         "preliminary_diagnosis": "",
         "confidence": 0.0,
-        "reason": "未配置大模型或解析失败,使用启发式判断",
+        "reason": "模型不可用或输出校验失败，需要补充信息或人工复核",
     }
 
 
@@ -173,9 +187,9 @@ def split_diagnosis_sections(text: Optional[str]) -> Dict[str, str]:
     final_lines: List[str] = []
     for key, blk in blocks:
         if key in _TREAT_KEYS:
-            treat_lines.extend(blk[1:])  # 丢标题行：前端有独立的「治疗方案」标题
+            treat_lines.extend([_SECTION_HEAD_RE.match(blk[0]).group(2), *blk[1:]])
         elif key in _PREV_KEYS:
-            prev_lines.extend(blk[1:])
+            prev_lines.extend([_SECTION_HEAD_RE.match(blk[0]).group(2), *blk[1:]])
         else:
             final_lines.extend(blk)
 
@@ -224,18 +238,23 @@ def generate_diagnosis(
             f"{c.get('name', '')}({float(c.get('confidence', 0)):.0%})" for c in candidate_diseases
         )
     system_prompt = DIAGNOSIS_SYSTEM_PROMPT_TEMPLATE.format(
-        context=context,
-        symptoms="；".join(symptoms) if symptoms else "无",
-        image_analysis=image_analysis or "无图片分析结果",
-    )
+        context='参考知识在用户消息中提供。',
+        symptoms='见用户消息', image_analysis='见用户消息',
+    ) + UNTRUSTED_DATA_RULE
     if settings.LOCAL_ONLY:
         system_prompt += "\n请控制在400字以内，保留判断、依据、防治、预防及注意事项各节；依据不足时明确说明，药剂剂量未见于资料时不要补写。"
     user_prompt = (
+        f"症状: {'；'.join(symptoms)}\n图片分析: {image_analysis or '无'}\n参考知识: {context}\n"
         f"作物: {crop or '未知'}\n"
         f"环境条件: {conditions or '未知'}\n"
         f"既往用药: {medications or '无'}\n"
         f"候选病虫害: {candidates_text or '无'}\n"
         "请给出综合诊断结果(若信息不足请明确指出并建议补充信息)。"
     )
-    return _call_llm([{"role": "user", "content": user_prompt}], system_prompt,
+    answer = _call_llm([{"role": "user", "content": user_prompt}], system_prompt,
                      temperature=0.3, max_tokens=settings.OLLAMA_MAX_TOKENS if settings.LOCAL_ONLY else 2000)
+    if answer:
+        docs = visible_documents(retrieved_docs or [])
+        answer = check_dose_answer(f"{crop} {'；'.join(symptoms)} {medications}", answer, docs)
+        answer = format_references(answer, docs)
+    return answer

@@ -1,17 +1,25 @@
 """Evidence gates for explicitly requested years and pesticide doses."""
 import re
 
-DOSE_VALUE = re.compile(r'\d+(?:\.\d+)?(?:\s*[-—~～至]\s*\d+(?:\.\d+)?)?\s*(?:毫升|千克|公斤|克|倍液|倍|ml\b|mL\b|kg\b|g\b)')
+_NUMBER = r'(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)'
+DOSE_VALUE = re.compile(
+    _NUMBER + r'(?:\s*[-—~～至]\s*' + _NUMBER + r')?\s*'
+    r'(?:毫升|千克|公斤|毫克|微克|克|斤|倍液|倍|升|袋|瓶|ml\b|kg\b|mg\b|g\b|l\b|ppm\b|%)'
+    r'|' + _NUMBER + r'\s*[:：/]\s*' + _NUMBER, re.I)
 DOSE_QUESTION = re.compile(r'剂量|用量|药量|稀释|倍液|兑.{0,12}水|几毫升|多少毫升|多少克|几克|(?:用|加|放)多少')
 DOSE_INSUFFICIENT = '知识库中暂无充分依据确定该产品的具体用药剂量或兑水比例。请提供产品名称、有效成分含量、剂型及标签用量；目前不能给出具体数值。'
 
 
 def source_years(metadata):
-    year = metadata.get('source_year')
+    year = metadata.get('applicable_year') or metadata.get('source_year')
     if year:
         return {str(year)}
     # A filename/title's year is source context; body mentions can refer to other years.
-    return set(re.findall(r'((?:19|20)\d{2})年', str(metadata.get('title') or '')))
+    title_years = set(re.findall(r'((?:19|20)\d{2})年', str(metadata.get('title') or '')))
+    if title_years:
+        return title_years
+    # Publication date is source time, never an assertion of current applicability.
+    return set(re.findall(r'(?:19|20)\d{2}', str(metadata.get('published_date') or '')))
 
 
 def dose_evidence(query, docs):
@@ -26,12 +34,12 @@ def dose_evidence(query, docs):
         return []
     product = product.group(1)
     return [sentence for doc in docs for sentence in re.split(r'[。；\n]', doc.get('text', ''))
-            if product in sentence and DOSE_VALUE.search(sentence)]
+            if product in sentence and any(not value.endswith('%') for value in DOSE_VALUE.findall(sentence))]
 
 
 def evidence_reply(query, docs):
-    years = set(re.findall(r'((?:19|20)\d{2})年', query))
-    if years and not docs:
+    years = set(re.findall(r'(?:19|20)\d{2}', query))
+    if years and not any(source_years(doc) & years for doc in docs):
         return '知识库中暂无充分依据回答指定的' + '、'.join(sorted(years)) + '年资料问题，不能用其他年份资料代替。请提供对应年份的方案或调整查询年份。'
     if DOSE_QUESTION.search(query) and not dose_evidence(query, docs):
         return DOSE_INSUFFICIENT
@@ -56,9 +64,13 @@ def _normalize_dose(token: str) -> str:
 
 
 def check_dose_answer(query, answer, docs):
-    if not DOSE_QUESTION.search(query):
+    if not answer or not DOSE_VALUE.search(answer):
         return answer
-    supported = {_normalize_dose(re.sub(r'\s+', '', value))
-                 for sentence in dose_evidence(query, docs) for value in DOSE_VALUE.findall(sentence)}
-    emitted = {_normalize_dose(re.sub(r'\s+', '', value)) for value in DOSE_VALUE.findall(answer)}
-    return DOSE_INSUFFICIENT if emitted - supported else answer
+    def normalize(sentence):
+        sentence = re.sub(r'\[\d+\]|[*#]|^\s*[-•]\s*', '', sentence)
+        return _normalize_dose(re.sub(r'\s+', '', sentence)).strip('：:，,')
+    # A matching number alone cannot establish the product, denominator or use.
+    supported = [normalize(sentence) for sentence in dose_evidence(query, docs)]
+    emitted = [normalize(sentence) for sentence in re.split(r'[。；\n]', answer)
+               if DOSE_VALUE.search(sentence)]
+    return DOSE_INSUFFICIENT if any(sentence not in supported for sentence in emitted) else answer

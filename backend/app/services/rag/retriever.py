@@ -39,6 +39,7 @@ from .indexer import DEFAULT_PERSIST_DIR, EMBED_MODEL
 from .vector_store import LocalVectorStore, active_directory
 from .text_cleaning import clean_retrieval_text
 from .evidence import source_years
+from .embedding import get_embedding_model
 
 # ---- 检索行为开关 ----
 # import 期从环境变量读取默认值；运行期解析允许同名环境变量覆盖（无需重启即可切换，
@@ -88,6 +89,58 @@ def _resolve_rerank_model() -> str:
 _retriever_cache: dict = {}
 _reranker_cache: dict = {}
 _bm25_cache: dict = {}
+
+
+def _cache_put(cache, key, value):
+    cache[key] = value
+    while len(cache) > 4:
+        del cache[next(iter(cache))]
+
+
+def _store_revision(store):
+    return (getattr(store, 'disk_signature', None), store.count(),
+            id(getattr(store, '_docs', None)))
+
+
+def _servable_indices(store):
+    """Fail closed for revoked, deleted or superseded database knowledge."""
+    from .indexer import is_servable
+    from uuid import UUID
+    identifiers = {}
+    allowed = set()
+    for i, doc in enumerate(store._docs):
+        meta = doc.get('metadata') or {}
+        if not is_servable(meta):
+            continue
+        if str(doc.get('id', '')).startswith('structured:') and 'status' not in meta:
+            continue  # Legacy structured snapshots lack publication provenance.
+        kid = meta.get('knowledge_id')
+        # Legacy imported chunks must be republished with traceable DB metadata.
+        if not kid and str(doc.get('id', '')).startswith('kb:'):
+            candidate = doc['id'].split(':')[1]
+            try:
+                UUID(candidate)
+                kid = candidate
+            except ValueError:
+                pass
+        if str(doc.get('id', '')).startswith('doc:'):
+            continue
+        if kid:
+            identifiers[i] = (kid, meta.get('version'))
+        else:
+            allowed.add(i)
+    if identifiers:
+        from app.database import SessionLocal
+        from app.models.db_models import Knowledge
+        with SessionLocal() as db:
+            current = {}
+            ids = sorted({kid for kid, _ in identifiers.values()})
+            for start in range(0, len(ids), 500):
+                current.update(db.query(Knowledge.id, Knowledge.version).filter(
+                    Knowledge.id.in_(ids[start:start + 500]), Knowledge.status == 'published').all())
+        allowed.update(i for i, (kid, version) in identifiers.items()
+                       if version is not None and current.get(kid) == version)
+    return allowed
 
 
 def _bigrams(text: str) -> List[str]:
@@ -141,16 +194,17 @@ def _get_bm25(store: LocalVectorStore) -> _BM25:
     """按存储目录缓存 BM25 索引，向量库换代时自动失效。"""
     key = store.persist_dir
     cached = _bm25_cache.get(key)
-    if cached is not None and cached[0] == store.count():
+    if cached is not None and cached[0] == _store_revision(store):
         return cached[1]
     index = _BM25(store._docs)
-    _bm25_cache[key] = (store.count(), index)
+    _cache_put(_bm25_cache, key, (_store_revision(store), index))
     return index
 
 
 def _vector_candidates(query: str, store: LocalVectorStore, model, pool: int,
-                       allow_historical: bool) -> List[Dict[str, Any]]:
-    qv = model.encode([query], normalize_embeddings=True, convert_to_numpy=True)
+                       allow_historical: bool, query_embedding=None) -> List[Dict[str, Any]]:
+    qv = query_embedding if query_embedding is not None else model.encode(
+        [query], normalize_embeddings=True, convert_to_numpy=True)
     return store.query(qv[0], top_k=pool, allow_historical=allow_historical)
 
 
@@ -167,6 +221,7 @@ def _fuse(vector_hits: List[Dict[str, Any]],
         if idx is None:
             continue
         pool[idx] = dict(hit)
+        pool[idx]['score_kind'] = 'cosine'
         fused[idx] += 1.0 / (_RRF_K + rank + 1)
 
     for rank, (idx, lex_score) in enumerate(lexical_hits):
@@ -174,21 +229,36 @@ def _fuse(vector_hits: List[Dict[str, Any]],
             continue
         if idx not in pool:
             doc = store._docs[idx]
-            pool[idx] = {"text": doc["text"], "metadata": doc["metadata"], "score": 0.0}
+            pool[idx] = {"idx": idx, "text": doc["text"], "metadata": doc["metadata"], "score": 0.0,
+                         "score_kind": "unverified"}
         pool[idx]["lexical_score"] = round(lex_score, 4)
         fused[idx] += 1.0 / (_RRF_K + rank + 1)
 
-    max_fused = max(fused.values()) if fused else 0.0
     for idx, item in pool.items():
         item["fused_score"] = round(fused[idx], 6)
-        # 仅词面命中(未进入向量召回)的条目 score 为 0,直接下发会让提示词/前端
-        # 显示"相关度 0.00",且会被 RAG_MIN_SCORE 误杀。用归一化融合分回填,
-        # 保证 0~1、与 fused_score 排序单调一致。重排路径会覆盖 score,不受影响。
-        if not item.get("score") and max_fused > 0:
-            item["score"] = round(fused[idx] / max_fused, 4)
 
     ordered = sorted(pool.values(), key=lambda x: x["fused_score"], reverse=True)
     return ordered[:limit]
+
+
+def _score_lexical_candidates(query, candidates, store, model, query_embedding=None):
+    """Keep ranking scores separate; lexical-only hits need actual cosine evidence."""
+    pending = [item for item in candidates if item.get('score_kind') == 'unverified']
+    if not pending or model is None or getattr(store, '_vectors', None) is None:
+        return
+    try:
+        embedding = query_embedding if query_embedding is not None else model.encode(
+            [query], normalize_embeddings=True, convert_to_numpy=True)
+        query_vector = np.array(embedding[0], dtype=np.float32, copy=True)
+        query_vector /= np.linalg.norm(query_vector) + 1e-12
+        scores = store._vectors[[item['idx'] for item in pending]] @ query_vector
+        for item, score in zip(pending, scores):
+            if np.isfinite(score):
+                item['score'] = round(float(score), 4)
+                item['score_kind'] = 'cosine'
+    except Exception as exc:
+        # No semantic evidence means score stays zero; a reranker can still evaluate it.
+        logger.warning('词面候选相关度核验失败: %s', exc)
 
 
 def embedder_status() -> Tuple[bool, str]:
@@ -209,9 +279,9 @@ def get_store(
     key = (persist_dir, embed_model)
     if key in _retriever_cache:
         store, model = _retriever_cache[key]
-        if store.persist_dir != active_directory(persist_dir):
+        if store.persist_dir != active_directory(persist_dir) or store.disk_signature != store.current_disk_signature():
             store = LocalVectorStore(persist_dir, embed_model)
-            _retriever_cache[key] = (store, model)
+            _cache_put(_retriever_cache, key, (store, model))
         return store, model
 
     if SentenceTransformer is None:
@@ -225,9 +295,9 @@ def get_store(
         )
 
     store = LocalVectorStore(persist_dir, embed_model)
-    model = SentenceTransformer(embed_model)
+    model = get_embedding_model(embed_model, SentenceTransformer)
     model.max_seq_length = 512
-    _retriever_cache[key] = (store, model)
+    _cache_put(_retriever_cache, key, (store, model))
     return store, model
 
 
@@ -308,10 +378,10 @@ def _get_disease_lexicon(store) -> Dict[str, Any]:
     # 兼容测试用的 SimpleNamespace 等非真实存储（无 persist_dir 属性）
     key = getattr(store, "persist_dir", None) or id(store)
     cached = _lexicon_cache.get(key)
-    if cached is not None and cached[0] == store.count():
+    if cached is not None and cached[0] == _store_revision(store):
         return cached[1]
     lex = _build_disease_lexicon(store)
-    _lexicon_cache[key] = (store.count(), lex)
+    _cache_put(_lexicon_cache, key, (_store_revision(store), lex))
     return lex
 
 
@@ -398,50 +468,47 @@ def retrieve(
         return []
 
     pool = max(top_k * 4, 20)
+    allowed = _servable_indices(store)
     # 抽取 query 中的明确年份（带不带「年」字都识别，与下方 historical_question 判定保持一致）
     requested_years = set(re.findall(r'(?:19|20)\d{2}', query))
-    # 年份软偏好：仅当库里确有「显式标注了该年份」的块时才收紧候选池，否则不做年份
-    # 过滤。全库仅极少数块带 source_year，若硬性只保留「标注且匹配」的块，年份查询会
-    # 大面积漏查、甚至因无匹配标注而整体返回空（退化）。未标注年份的相关块应保留。
-    year_annotated = {i for i, d in enumerate(store._docs)
-                      if (d.get('metadata') or {}).get('source_year')}
+    # 指定年份必须有明确年份依据，未知年份不能代替。
     year_match = {i for i, d in enumerate(store._docs)
                   if requested_years and source_years(d.get('metadata') or {}) & requested_years}
-    if year_match:
-        # 保留「匹配年份」与「年份未标注」的块；明确标注了其他年份的块排除。
-        allowed = year_match | (set(range(store.count())) - year_annotated)
-    else:
-        # 库里没有该年份的标注块 → 不做年份过滤，避免退化/全空。
-        allowed = None
-    if allowed is not None and not allowed:
-        return []
+    if requested_years:
+        allowed &= year_match
     historical_question = bool(re.search(r'(?:19|20)\d{2}年?|历史|往年|去年|前年|当年|过去|回顾', query))
-    vector_hits = _vector_candidates(query, store, model, store.count() if allowed is not None else pool,
-                                     allow_historical=historical_question)
-    if allowed is not None:
-        # Rank within the requested year's corpus, rather than filtering a tiny top pool.
-        vector_hits = [hit for hit in vector_hits if hit['idx'] in allowed][:pool]
+    if not historical_question:
+        allowed = {i for i in allowed if not (store._docs[i].get('metadata') or {}).get('historical_only')}
+    if filter_metadata:
+        allowed = {i for i in allowed if all(
+            _enrich_metadata(dict(store._docs[i].get('metadata') or {})).get(k) == v
+            for k, v in filter_metadata.items())}
+    if not allowed:
+        return []
+    query_embedding = (model.encode([query], normalize_embeddings=True, convert_to_numpy=True)
+                       if model is not None and getattr(store, '_vectors', None) is not None else None)
+    vector_hits = _vector_candidates(query, store, model, store.count(),
+                                     allow_historical=historical_question, query_embedding=query_embedding)
+    # Rank both paths within the complete allowed corpus before truncating.
+    vector_hits = [hit for hit in vector_hits if hit['idx'] in allowed][:pool]
 
     if use_lexical is None:
         use_lexical = _resolve_hybrid_enabled()
     lexical_hits: List[Tuple[int, float]] = []
     if use_lexical:
         try:
-            lexical_hits = _get_bm25(store).search(query, top_k=store.count() if allowed is not None else pool)
-            if allowed is not None:
-                lexical_hits = [(idx, score) for idx, score in lexical_hits if idx in allowed][:pool]
-            if not historical_question:
-                lexical_hits = [(idx, score) for idx, score in lexical_hits
-                                if not store._docs[idx].get('metadata', {}).get('historical_only')]
+            lexical_hits = _get_bm25(store).search(query, top_k=store.count())
+            lexical_hits = [(idx, score) for idx, score in lexical_hits if idx in allowed][:pool]
         except Exception as e:  # pragma: no cover - 词面索引异常不应影响问答
             logger.warning("词面检索失败，回退纯向量检索: %s", e)
 
     merged = _fuse(vector_hits, lexical_hits, store, limit=pool)
+    _score_lexical_candidates(query, merged, store, model, query_embedding)
     # Lexical candidates must obey the same temporal policy as vector candidates.
     if not historical_question:
         merged = [r for r in merged if not r.get('metadata', {}).get('historical_only')]
 
-    # 应用元数据过滤(软过滤:命中则优先,全部落空时回退到未过滤结果)
+    # 显式元数据条件必须遵守，无匹配时返回空。
     # 过滤基于补全后的元数据,使按作物/病虫害过滤对仅含路径信息的 wiki 文档同样生效
     if filter_metadata:
         filtered = [
@@ -449,8 +516,7 @@ def retrieve(
             if all(_enrich_metadata(dict(r.get("metadata") or {})).get(k) == v
                    for k, v in filter_metadata.items())
         ]
-        if filtered:
-            merged = filtered
+        merged = filtered
 
     # 病害词表（从已标注块收集），使 raw 原始情报也能按文本推导命名主体
     lexicon = _get_disease_lexicon(store)
@@ -558,8 +624,6 @@ def _rerank(query: str, candidates: List[Dict[str, Any]], top_k: int,
             c["rerank_score"] = round(0.7 * float(c.get("score", 0)) + 0.3 * _lexical_score(query, c.get("text", "")), 4)
 
     candidates.sort(key=lambda x: x["rerank_score"], reverse=True)
-    for c in candidates:
-        c["score"] = c["rerank_score"]
     return candidates[:top_k]
 
 
@@ -591,15 +655,12 @@ def _year_ok_for_historical(meta: Dict[str, Any], historical_question: bool,
 
     - 非历史查询：无年份约束，恒 True。
     - 泛历史查询（命中历史词但未指明具体年份）：不做年份收窄，恒 True。
-    - 含具体年份且块未标注年份：保留（无法确认其不属于该年份，避免漏查）。
+    - 含具体年份且块未标注年份：排除，不能当作指定年份依据。
     - 含具体年份且块标注了其他年份：排除（明确不属于所问年份）。
     """
     if not historical_question or not requested_years:
         return True
-    sy = (meta or {}).get('source_year')
-    if not sy:
-        return True
-    return str(sy) in requested_years
+    return bool(source_years(meta or {}) & requested_years)
 
 
 def _cover_comparison_subjects(query, ranked, top_k, lexicon=None):
@@ -656,10 +717,13 @@ def retrieve_with_details(
             "crop": meta.get("crop", ""),
             "source_url": meta.get("source_url", ""),
             "source_urls": meta.get("source_urls") or ([meta['source_url']] if meta.get('source_url') else []),
-            "source_year": next(iter(source_years(meta)), ''),
+            "source_year": str(meta.get('source_year') or '') or next(iter(sorted(source_years(meta))), ''),
+            "applicable_year": meta.get('applicable_year', ''),
+            "published_date": meta.get('published_date', ''),
             "pest_disease": meta.get("pest_disease", ""),
             "text": d.get("text", ""),
             "score": round(float(d.get("score", 0)), 4),
+            "rerank_score": d.get('rerank_score'),
         })
     return results
 

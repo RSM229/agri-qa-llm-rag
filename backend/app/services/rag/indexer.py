@@ -3,7 +3,8 @@ import json
 import os
 import re
 import sys
-import uuid
+import tempfile
+import hashlib
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 
@@ -14,7 +15,7 @@ try:
 except ImportError:
     SentenceTransformer = None
 
-from .vector_store import LocalVectorStore
+from .vector_store import LocalVectorStore, writer_lock, publish_snapshot
 from .text_cleaning import clean_retrieval_text
 from .chunker import (
     CHUNK_OVERLAP,
@@ -23,9 +24,10 @@ from .chunker import (
 )
 from .chunker import split_paragraphs as _split_paragraphs_impl
 from app.config import settings
+from .embedding import get_embedding_model, fit_documents
 
 _PROJECT_ROOT = str(os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4)))
-_SOURCE_ROOT = os.path.join(_PROJECT_ROOT, "agri-wiki")
+_SOURCE_ROOT = settings.RAG_SOURCE_ROOT or os.path.join(_PROJECT_ROOT, "agri-wiki")
 
 # 读数端必须和写入端（ingest.py 用的是 settings.RAG_PERSIST_DIR）指向同一个目录，
 # 否则「重建索引」写进去的文件，检索时读不到。
@@ -66,7 +68,7 @@ _LINK_DUMP_RE = re.compile(r"(?:\]\(https?://|\s=>\s*https?://|^\s*https?://)")
 # 注入后能显著提升召回；置 0 可关闭（用于对照实验）。
 CHUNK_WITH_CONTEXT = os.environ.get("RAG_CHUNK_CONTEXT", "1").lower() not in ("0", "false", "no")
 
-EMBED_MODEL = "BAAI/bge-base-zh-v1.5"
+EMBED_MODEL = settings.RAG_EMBED_MODEL
 
 
 def _looks_like_link_dump(text: str) -> bool:
@@ -158,7 +160,7 @@ def load_knowledge_docs(knowledge_dir) -> List[Dict[str, Any]]:
 
                     marker = re.search(r'<!-- knowledge-meta: (.*?) -->', text)
                     policy_meta = json.loads(marker.group(1)) if marker else {}
-                    if policy_meta.get('status') == 'draft' or policy_meta.get('policy') == 'archive':
+                    if not is_servable(policy_meta):
                         continue
                     title = next((line[2:].strip() for line in text.splitlines() if line.startswith('# ')), fpath.stem)
                     # Legacy curated pages also need temporal isolation.
@@ -189,6 +191,9 @@ def load_knowledge_docs(knowledge_dir) -> List[Dict[str, Any]]:
                                 "historical_only": history,
                                 "published_date": policy_meta.get('date', ''),
                                 "source_url": policy_meta.get('url', ''),
+                                "status": "published",
+                                "source_year": policy_meta.get('source_year', ''),
+                                "applicable_year": policy_meta.get('applicable_year', ''),
                             },
                         })
                 except Exception as e:
@@ -229,7 +234,7 @@ def load_structured_knowledge(knowledge_dir) -> List[Dict[str, Any]]:
             except Exception as e:
                 print(f"[indexer] Error loading structured {fpath}: {e}")
 
-    return docs
+    return split_structured_docs(docs)
 
 
 def process_structured_item(item: Dict, fpath: Path, idx: int) -> Dict[str, Any]:
@@ -256,7 +261,7 @@ def process_structured_item(item: Dict, fpath: Path, idx: int) -> Dict[str, Any]
     text = "\n".join(text_parts)
 
     return {
-        "id": f"structured:{fpath.stem}:{idx}",
+        "id": f"structured:{fpath.resolve().as_posix()}:{idx}",
         "text": text,
         "metadata": {
             "source": f"structured/{fpath.name}",
@@ -264,9 +269,58 @@ def process_structured_item(item: Dict, fpath: Path, idx: int) -> Dict[str, Any]
             "title": title,
             "crop": crop,
             "pest_disease": pest_disease,
-            "original_source": source
+            "original_source": source,
+            "source_url": item.get('source_url', ''),
+            "version": item.get('version', 1),
+            "status": item.get('status', 'published'),
+            "policy": item.get('policy', ''),
+            "historical_only": item.get('policy') == 'historical',
+            "source_year": item.get('source_year', ''),
+            "applicable_year": item.get('applicable_year', ''),
+            "published_date": item.get('published_date') or item.get('date', ''),
+            "chunk_idx": idx,
         },
     }
+
+
+def is_servable(meta):
+    return meta.get('status', 'published') == 'published' and meta.get('policy') != 'archive'
+
+
+def split_structured_docs(docs):
+    result = []
+    for doc in docs:
+        if not is_servable(doc['metadata']):
+            continue
+        for i, text in enumerate(_split_paragraphs(doc['text'])):
+            result.append({**doc, 'id': f"{doc['id']}:chunk:{i}", 'text': text,
+                           'metadata': {**doc['metadata'], 'chunk_idx': i}})
+    return result
+
+
+def knowledge_documents(item):
+    if item.status != 'published':
+        return []
+    return [{'id': f'kb:{item.id}:{i}', 'text': text, 'metadata': {
+        'knowledge_id': item.id, 'source': item.source or f'database/{item.id}',
+        'type': item.category, 'title': item.title, 'crop': item.crop or '',
+        'pest_disease': item.pest_disease or '', 'source_url': item.source_url or '',
+        'historical_only': bool(re.search(r'预报|预警|发生趋势|发生动态|虫情|周报|月报', item.title or '')),
+        'status': item.status, 'version': item.version, 'chunk_idx': i}}
+        for i, text in enumerate(_split_paragraphs(item.content or ''))]
+
+
+def load_database_knowledge(db=None) -> List[Dict[str, Any]]:
+    """Rebuild from current published rows, never from stale vector snapshots."""
+    if db is None:
+        from app.database import SessionLocal
+        with SessionLocal() as session:
+            return load_database_knowledge(session)
+    from app.models.db_models import Knowledge
+    docs = []
+    for item in db.query(Knowledge).filter(Knowledge.status == 'published').order_by(Knowledge.id).yield_per(100):
+        docs.extend(knowledge_documents(item))
+    return docs
 
 
 def build_index(
@@ -275,6 +329,47 @@ def build_index(
     embed_model: str = EMBED_MODEL,
     force_rebuild: bool = False,
     structured_dirs=DEFAULT_STRUCTURED_DIRS,
+    database_docs: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    # All entry points publish a full replacement; ID skipping cannot handle deletion.
+    def source_signature():
+        files = []
+        for directory in _as_dirs(knowledge_dir) + _as_dirs(structured_dirs):
+            for path in sorted(Path(directory).rglob('*')):
+                if path.resolve().is_relative_to(Path(persist_dir).resolve()):
+                    continue
+                if path.is_file() and path.suffix.lower() in ('.md', '.txt', '.json', '.jsonl'):
+                    files.append((str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+        return files
+
+    with writer_lock(persist_dir):
+        for directory in _as_dirs(knowledge_dir) + _as_dirs(structured_dirs):
+            if not Path(directory).is_dir():
+                raise ValueError(f'必需语料目录不可用，已保留原索引: {directory}')
+        supplied = database_docs is not None
+        source_snapshot = source_signature()
+        snapshot = database_docs if supplied else load_database_knowledge()
+        root = Path(persist_dir).resolve()
+        with tempfile.TemporaryDirectory(prefix='.build-', dir=root) as staging:
+            count = _build_index(knowledge_dir, staging, embed_model, False, structured_dirs, snapshot)
+            if not count:
+                raise ValueError('没有可发布的知识，已保留原索引')
+            store = LocalVectorStore(staging, embed_model)
+            if not supplied and snapshot != load_database_knowledge():
+                raise ValueError('构建期间知识已变化，请重试；已保留原索引')
+            if source_snapshot != source_signature():
+                raise ValueError('构建期间语料已变化，请重试；已保留原索引')
+            publish_snapshot(root, store._docs, store._vectors, embed_model)
+        return count
+
+
+def _build_index(
+    knowledge_dir=DEFAULT_KNOWLEDGE_DIRS,
+    persist_dir: str = DEFAULT_PERSIST_DIR,
+    embed_model: str = EMBED_MODEL,
+    force_rebuild: bool = False,
+    structured_dirs=DEFAULT_STRUCTURED_DIRS,
+    database_docs=None,
 ) -> int:
     """构建向量索引。
 
@@ -284,7 +379,7 @@ def build_index(
         raise ImportError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
     print(f"[indexer] 加载 embedding 模型 {embed_model} ...")
-    model = SentenceTransformer(embed_model)
+    model = get_embedding_model(embed_model, SentenceTransformer)
     model.max_seq_length = 512
 
     print("[indexer] 加载非结构化知识文档 ...")
@@ -295,7 +390,7 @@ def build_index(
     structured_docs = load_structured_knowledge(structured_dirs)
     print(f"  结构化块: {len(structured_docs)}")
 
-    all_docs = wiki_docs + structured_docs
+    all_docs = list(database_docs or []) + wiki_docs + structured_docs
     if not all_docs:
         print("[indexer] 无文档可索引,退出")
         return 0
@@ -306,13 +401,13 @@ def build_index(
     deduped = []
     for d in all_docs:
         key = re.sub(r"\s+", "", d["text"])
-        if key in seen_text:
+        if key in seen_text and not d.get('metadata', {}).get('knowledge_id'):
             continue
         seen_text.add(key)
         deduped.append(d)
     if len(deduped) != len(all_docs):
         print(f"[indexer] 去重: {len(all_docs)} -> {len(deduped)} 块")
-    all_docs = deduped
+    all_docs = fit_documents(deduped, model)
 
     store = LocalVectorStore(persist_dir, embed_model)
     print(f"[indexer] 初始化向量存储: {persist_dir} (已有 {store.count()} 条)")
@@ -351,37 +446,32 @@ def add_documents(
     persist_dir: str = DEFAULT_PERSIST_DIR,
     embed_model: str = EMBED_MODEL,
 ) -> int:
-    """增量添加文档到索引"""
-    if SentenceTransformer is None:
-        raise ImportError("sentence-transformers not installed")
+    """Replace every supplied source's chunks in an isolated generation.
 
+    Deleting a source requires full build_index, which always replaces the corpus.
+    """
     if not documents:
         return 0
-
-    model = SentenceTransformer(embed_model)
-    model.max_seq_length = 512
-
-    store = LocalVectorStore(persist_dir, embed_model)
-
-    # 过滤已存在
-    existing_ids = {d["id"] for d in store._docs}
-    new_docs = [d for d in documents if d["id"] not in existing_ids]
-
-    if not new_docs:
-        return store.count()
-
-    texts = [d["text"] for d in new_docs]
-    embeddings = model.encode(texts, batch_size=64, show_progress_bar=True,
-                              normalize_embeddings=True, convert_to_numpy=True)
-
-    store.add(
-        ids=[d["id"] for d in new_docs],
-        documents=texts,
-        metadatas=[d["metadata"] for d in new_docs],
-        embeddings=embeddings,
-    )
-
-    return store.count()
+    if SentenceTransformer is None:
+        raise ImportError('sentence-transformers not installed')
+    model = get_embedding_model(embed_model, SentenceTransformer)
+    documents = fit_documents(documents, model)
+    with writer_lock(persist_dir):
+        store = LocalVectorStore(persist_dir, embed_model)
+        def source(doc):
+            meta = doc.get('metadata') or {}
+            return meta.get('knowledge_id') or meta.get('source') or doc['id']
+        sources = {source(doc) for doc in documents}
+        keep = [i for i, doc in enumerate(store._docs) if source(doc) not in sources]
+        texts = [d['text'] for d in documents]
+        import numpy as np
+        embeddings = model.encode(texts, batch_size=64, normalize_embeddings=True, convert_to_numpy=True)
+        embeddings = np.asarray(embeddings, dtype=np.float32)
+        embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-12
+        docs = [store._docs[i] for i in keep] + documents
+        vectors = np.vstack([store._vectors[keep], embeddings]) if keep else embeddings
+        publish_snapshot(persist_dir, docs, vectors, embed_model)
+        return len(docs)
 
 
 if __name__ == "__main__":

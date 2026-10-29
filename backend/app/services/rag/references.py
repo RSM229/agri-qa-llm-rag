@@ -24,9 +24,9 @@ def format_references(content: str, citations: list[dict], append_footer: bool =
     结构化来源区（可点击看标题/来源/相关度/原文），正文再加纯文本脚注属重复。
     需要兼容旧版纯文本输出时传 append_footer=True。
     """
-    if not citations:
-        return content
     content = re.split(r"【(?:参考来源|参考资料|检索参考资料)", content, maxsplit=1)[0].rstrip()
+    valid = {str(c['index']) for c in citations}
+    content = re.sub(r'\[(\d+)\]', lambda match: match.group(0) if match.group(1) in valid else '', content)
     return content + reference_footer(citations) if append_footer else content
 
 

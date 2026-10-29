@@ -1,22 +1,23 @@
 """文档处理和导入模块"""
-import logging
-import os
 import json
-import uuid
 import hashlib
-from typing import List, Dict, Any, Optional
+import re
+from typing import List, Dict, Any
 from pathlib import Path
-from datetime import datetime
 
 from app.services.storage_service import StorageService
 from app.services.rag.indexer import (
     _split_paragraphs,
     process_structured_item,
 )
-from app.services.rag.vector_store import LocalVectorStore
 from app.config import settings
 
-logger = logging.getLogger(__name__)
+def import_directory(directory: str) -> Path:
+    root = Path(settings.KNOWLEDGE_BASE_DIR).resolve()
+    target = Path(directory).resolve()
+    if not target.is_relative_to(root) or not target.is_dir():
+        raise ValueError("只能导入知识暂存目录内的文件夹")
+    return target
 
 
 class DocumentProcessor:
@@ -170,226 +171,86 @@ class DocumentProcessor:
 
 
 class KnowledgeImporter:
-    """知识库导入器"""
+    """Import into the database; only an explicit rebuild publishes searchable content."""
 
     def __init__(self, db_session):
         self.storage = StorageService(db_session)
         self.processor = DocumentProcessor(db_session)
-        self.vector_store = LocalVectorStore(settings.RAG_PERSIST_DIR, settings.RAG_EMBED_MODEL)
 
-    def import_from_directory(
-        self,
-        directory: str,
-        category: str = "general",
-        crop: str = "",
-        pest_disease: str = "",
-        source: str = "",
-        created_by: str = None,
-    ) -> Dict[str, Any]:
-        """从目录批量导入知识"""
-        results = {
-            "total_files": 0,
-            "successful": 0,
-            "failed": 0,
-            "errors": [],
-            "knowledge_ids": []
-        }
+    def import_from_directory(self, directory, category="general", crop="", pest_disease="",
+                              source="", created_by=None):
+        result = {'total_files': 0, 'successful': 0, 'failed': 0, 'errors': [],
+                  'skipped': 0, 'knowledge_ids': [], 'index_status': 'pending_rebuild'}
+        directory = import_directory(directory)
+        root = Path(settings.KNOWLEDGE_BASE_DIR).resolve()
+        for path in directory.rglob('*'):
+            if not path.is_file() or path.suffix.lower() not in DocumentProcessor.SUPPORTED_EXTENSIONS:
+                continue
+            result['total_files'] += 1
+            try:
+                if not path.resolve().is_relative_to(root):
+                    raise ValueError('文件链接超出知识暂存目录，已拒绝')
+                if path.suffix.lower() in ('.json', '.jsonl'):
+                    text = path.read_text(encoding='utf-8-sig')
+                    rows = ([json.loads(line) for line in text.splitlines() if line.strip()]
+                            if path.suffix.lower() == '.jsonl' else json.loads(text))
+                    rows = rows if isinstance(rows, list) else [rows]
+                elif path.suffix.lower() in ('.md', '.txt'):
+                    text = path.read_text(encoding='utf-8-sig')
+                    if '<!-- rag:exclude -->' in text:
+                        result['skipped'] += 1
+                        continue
+                    marker = re.search(r'<!-- knowledge-meta: (.*?) -->', text)
+                    policy = json.loads(marker.group(1)) if marker else {}
+                    rows = [{'title': path.stem, 'content': text, 'category': category,
+                             'crop': crop, 'pest_disease': pest_disease,
+                             'source': source or str(path), **policy}]
+                else:
+                    docs = self.processor.process_file(str(path))
+                    rows = [{'title': path.stem, 'content': '\n\n'.join(d['text'] for d in docs),
+                             'category': category, 'crop': crop, 'pest_disease': pest_disease,
+                             'source': source or str(path)}]
+                imported = self.import_structured_data(rows, created_by)
+                result['knowledge_ids'].extend(imported['knowledge_ids'])
+                if imported['failed']:
+                    result['failed'] += 1
+                    result['errors'].extend(imported['errors'])
+                else:
+                    result['successful'] += 1
+            except Exception as exc:
+                self.storage.db.rollback()
+                result['failed'] += 1
+                result['errors'].append(f'{path}: {exc}')
+        return result
 
-        dir_path = Path(directory)
-        if not dir_path.exists():
-            results["errors"].append(f"Directory not found: {directory}")
-            return results
-
-        for file_path in dir_path.rglob("*"):
-            if file_path.is_file() and file_path.suffix.lower() in DocumentProcessor.SUPPORTED_EXTENSIONS:
-                results["total_files"] += 1
-                try:
-                    metadata = {
-                        "type": category,
-                        "crop": crop,
-                        "pest_disease": pest_disease,
-                        "source": source or str(file_path),
-                        "relative_path": str(file_path.relative_to(dir_path)),
-                    }
-                    docs = self.processor.process_file(str(file_path), metadata)
-
-                    if docs:
-                        # 创建知识条目
-                        knowledge = self.storage.create_knowledge(
-                            title=file_path.stem,
-                            content="\n\n".join([d["text"] for d in docs]),
-                            category=category,
-                            crop=crop,
-                            pest_disease=pest_disease,
-                            source=source or str(file_path),
-                            created_by=created_by,
-                            status="published"
-                        )
-
-                        # 存储chunks
-                        for doc in docs:
-                            self.storage.add_knowledge_chunk(
-                                knowledge_id=knowledge.id,
-                                chunk_index=doc["metadata"]["chunk_idx"],
-                                content=doc["text"],
-                                metadata=doc["metadata"]
-                            )
-
-                        # 添加到向量索引
-                        self._add_to_vector_index(docs)
-
-                        results["successful"] += 1
-                        results["knowledge_ids"].append(knowledge.id)
-                    else:
-                        results["failed"] += 1
-                        results["errors"].append(f"{file_path}: No content extracted")
-
-                except Exception as e:
-                    results["failed"] += 1
-                    results["errors"].append(f"{file_path}: {str(e)}")
-
-        return results
-
-    def import_structured_data(
-        self,
-        data: List[Dict[str, Any]],
-        created_by: str = None,
-    ) -> Dict[str, Any]:
-        """导入结构化数据"""
-        results = {
-            "total_items": len(data),
-            "successful": 0,
-            "failed": 0,
-            "errors": [],
-            "knowledge_ids": []
-        }
-
+    def import_structured_data(self, data, created_by=None):
+        from app.models.db_models import Knowledge
+        result = {'total_items': len(data), 'successful': 0, 'failed': 0, 'errors': [],
+                  'knowledge_ids': [], 'index_status': 'pending_rebuild', 'indexed': 0}
         for idx, item in enumerate(data):
             try:
-                # 验证必需字段
-                if not item.get("content"):
-                    results["failed"] += 1
-                    results["errors"].append(f"Item {idx}: Missing content")
-                    continue
+                if not isinstance(item, dict) or not isinstance(item.get('content'), str) or not item['content'].strip():
+                    raise ValueError('Missing content')
+                status = item.get('status', 'published')
+                if status not in ('draft', 'published', 'archived'):
+                    raise ValueError('Invalid knowledge status')
+                if item.get('policy') == 'archive':
+                    status = 'archived'
+                values = {key: item.get(key, '') for key in (
+                    'crop', 'pest_disease', 'source', 'source_url', 'author')}
+                values.update(title=item.get('title', f'知识条目_{idx}'), content=item['content'],
+                              category=item.get('category', 'general'), status=status, created_by=created_by)
+                # Retrying an identical import must not create duplicate knowledge rows.
+                knowledge = self.storage.db.query(Knowledge).filter_by(**values).first()
+                if knowledge is None:
+                    knowledge = self.storage.create_knowledge(**values)
+                result['knowledge_ids'].append(knowledge.id)
+                result['successful'] += 1
+            except Exception as exc:
+                self.storage.db.rollback()
+                result['failed'] += 1
+                result['errors'].append(f'Item {idx}: {exc}')
+        return result
 
-                knowledge = self.storage.create_knowledge(
-                    title=item.get("title", f"知识条目_{idx}"),
-                    content=item["content"],
-                    category=item.get("category", "general"),
-                    crop=item.get("crop", ""),
-                    pest_disease=item.get("pest_disease", ""),
-                    source=item.get("source", ""),
-                    source_url=item.get("source_url", ""),
-                    author=item.get("author", ""),
-                    status=item.get("status", "published"),
-                    created_by=created_by,
-                )
-
-                # 分块存储
-                chunks = _split_paragraphs(item["content"])
-                for i, chunk in enumerate(chunks):
-                    self.storage.add_knowledge_chunk(
-                        knowledge_id=knowledge.id,
-                        chunk_index=i,
-                        content=chunk,
-                        metadata={
-                            "source": knowledge.source,
-                            "type": knowledge.category,
-                            "title": knowledge.title,
-                            "crop": knowledge.crop,
-                            "pest_disease": knowledge.pest_disease,
-                        }
-                    )
-
-                # 添加到向量索引
-                docs = [{
-                    "id": f"kb:{knowledge.id}:{i}",
-                    "text": chunk,
-                    "metadata": {
-                        "source": knowledge.source,
-                        "type": knowledge.category,
-                        "title": knowledge.title,
-                        "crop": knowledge.crop,
-                        "pest_disease": knowledge.pest_disease,
-                    }
-                } for i, chunk in enumerate(chunks)]
-                self._add_to_vector_index(docs)
-
-                results["successful"] += 1
-                results["knowledge_ids"].append(knowledge.id)
-
-            except Exception as e:
-                results["failed"] += 1
-                results["errors"].append(f"Item {idx}: {str(e)}")
-
-        return results
-
-    def _add_to_vector_index(self, docs: List[Dict[str, Any]]):
-        """将文档添加到向量索引"""
-        try:
-            from sentence_transformers import SentenceTransformer
-            model = SentenceTransformer(settings.RAG_EMBED_MODEL)
-            model.max_seq_length = 512
-
-            texts = [d["text"] for d in docs]
-            embeddings = model.encode(texts, batch_size=64, show_progress_bar=False,
-                                      normalize_embeddings=True, convert_to_numpy=True)
-
-            self.vector_store.add(
-                ids=[d["id"] for d in docs],
-                documents=texts,
-                metadatas=[d["metadata"] for d in docs],
-                embeddings=embeddings,
-            )
-        except Exception as e:
-            # 写入向量索引失败会让知识只进数据库、检索不到（静默退化），必须留痕。
-            logger.warning("知识写入向量索引失败（该条目可能检索不到）: %s", e, exc_info=True)
-
-    def update_knowledge(self, knowledge_id: str, updates: Dict[str, Any]) -> bool:
-        """更新知识条目并同步向量索引"""
-        knowledge = self.storage.get_knowledge(knowledge_id)
-        if not knowledge:
-            return False
-
-        # 更新数据库
-        updated = self.storage.update_knowledge(knowledge_id, **updates)
-        if not updated:
-            return False
-
-        # 重新分块并更新向量索引
-        if "content" in updates:
-            # 删除旧chunks
-            self.storage.delete_knowledge_chunks(knowledge_id)
-
-            # 创建新chunks
-            chunks = _split_paragraphs(updates["content"])
-            docs = []
-            for i, chunk in enumerate(chunks):
-                self.storage.add_knowledge_chunk(
-                    knowledge_id=knowledge_id,
-                    chunk_index=i,
-                    content=chunk,
-                    metadata={
-                        "source": updated.source,
-                        "type": updated.category,
-                        "title": updated.title,
-                        "crop": updated.crop,
-                        "pest_disease": updated.pest_disease,
-                    }
-                )
-                docs.append({
-                    "id": f"kb:{knowledge_id}:{i}",
-                    "text": chunk,
-                    "metadata": {
-                        "source": updated.source,
-                        "type": updated.category,
-                        "title": updated.title,
-                        "crop": updated.crop,
-                        "pest_disease": updated.pest_disease,
-                    }
-                })
-
-            # 更新向量索引 (需要重建或增量更新)
-            self._add_to_vector_index(docs)
-
-        return True
+    def update_knowledge(self, knowledge_id, updates):
+        return bool(self.storage.update_knowledge(knowledge_id, **updates))
