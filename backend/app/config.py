@@ -76,6 +76,14 @@ class Settings(BaseSettings):
     # 本地 TTS 单次合成期限：espeak/SAPI 子进程已有 120s 超时；pyttsx3 走线程 +
     # 期限等待避免 runAndWait 卡死占用合成锁（B6-4）。
     LOCAL_TTS_MAX_INFERENCE_SEC: float = 120.0
+    # TTS 产物保留与回收（B6-1 收尾）：
+    # 合成音频是一次性播报产物，一次问答就可能落一份 wav；只登记 FileMeta 不回收
+    # 会持续吃满 UPLOAD_DIR。按「超期」+「单用户超量」两条规则回收，另清扫
+    # 修复前遗留的孤儿 tts_*.wav（无 FileMeta 记录）。周期任务见 main.lifespan。
+    TTS_CLEANUP_ENABLED: bool = True
+    TTS_RETENTION_HOURS: float = Field(24.0, ge=0.1, le=720)
+    TTS_MAX_FILES_PER_USER: int = Field(50, ge=1, le=5000)
+    TTS_CLEANUP_INTERVAL_SEC: float = Field(1800.0, ge=60, le=86400)
 
     # ================= 云端 API（默认全部关闭）=================
     # AI Providers

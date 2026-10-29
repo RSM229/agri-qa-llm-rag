@@ -66,13 +66,31 @@ def _synthesize_espeak(text: str, out_path: str) -> None:
 
 def _synthesize_pyttsx3(text: str, out_path: str) -> None:
     import pyttsx3  # 仅 Windows 环境预期可用
+    import threading
 
-    engine = pyttsx3.init()
-    if settings.LOCAL_TTS_VOICE:
-        engine.setProperty("voice", settings.LOCAL_TTS_VOICE)
-    engine.setProperty("rate", settings.LOCAL_TTS_RATE)
-    engine.save_to_file(text, out_path)
-    engine.runAndWait()
+    def _run():
+        # SAPI 通过 COM 调用，需在当前线程初始化公寓；失败则交由上层报错。
+        try:
+            import pythoncom
+
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        engine = pyttsx3.init()
+        if settings.LOCAL_TTS_VOICE:
+            engine.setProperty("voice", settings.LOCAL_TTS_VOICE)
+        engine.setProperty("rate", settings.LOCAL_TTS_RATE)
+        engine.save_to_file(text, out_path)
+        engine.runAndWait()
+
+    # runAndWait 无内置超时，放到守护线程并设期限，避免卡死占用合成锁（B6-4）。
+    t = threading.Thread(target=_run, name="pyttsx3-tts", daemon=True)
+    t.start()
+    t.join(float(getattr(settings, "LOCAL_TTS_MAX_INFERENCE_SEC", 120.0)))
+    if t.is_alive():
+        raise RuntimeError("pyttsx3 合成超过期限，已终止等待")
+    if not os.path.exists(out_path):
+        raise RuntimeError("pyttsx3 合成未产出音频文件")
 
 
 def _synthesize_sapi(text: str, out_path: str) -> None:

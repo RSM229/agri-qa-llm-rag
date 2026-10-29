@@ -20,6 +20,13 @@ from app.config import settings
 
 _logger = logging.getLogger(__name__)
 
+
+class ASRServiceError(RuntimeError):
+    """本地 ASR 服务级故障（模型不可用/推理异常/超时）。
+
+    与「没有识别出内容」（静音、低置信）区分开，便于上层返回 503 而非 422（B6-10）。
+    """
+
 _PROJECT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
 )
@@ -275,7 +282,8 @@ class LocalASRProvider:
 
         engine = _load_engine(dialect)
         if engine is None:
-            return ""
+            # 模型/依赖缺失属于服务级故障，抛异常由上层区分（B6-10）。
+            raise ASRServiceError("本地 ASR 模型不可用（缺 funasr 或模型目录）")
 
         import tempfile
 
@@ -287,9 +295,11 @@ class LocalASRProvider:
 
             deadline = float(getattr(settings, "LOCAL_ASR_MAX_INFERENCE_SEC", 120.0))
             return _infer_with_deadline(engine, tmp_path, dialect, deadline)
-        except Exception as exc:  # 静默失败会让前端只看到"未识别"，排查困难
+        except ASRServiceError:
+            raise
+        except Exception as exc:  # 推理/解码异常属于服务级故障（B6-10）
             _logger.warning("本地 ASR 识别失败(%s): %s", suffix, exc)
-            return ""
+            raise ASRServiceError(f"本地 ASR 识别失败: {exc}") from exc
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -350,7 +360,7 @@ def _infer_with_deadline(engine, tmp_path: str, dialect: str, deadline_sec: floa
     t.join(deadline_sec)
     if t.is_alive():
         _logger.warning("ASR 推理超过 %.0fs 期限，判定超时（原生计算无法强制中止）", deadline_sec)
-        return ""
+        raise ASRServiceError("本地 ASR 推理超时")
     if "e" in err:
         raise err["e"]
     return holder.get("r", "")
@@ -382,13 +392,23 @@ def _infer(engine, tmp_path: str, dialect: str) -> str:
                                      use_itn=True, output_dir=None)
     if not result:
         return ""
-    first = result[0] if isinstance(result, list) else result
-    text = _clean_text(first.get("text") or "")
-    # 低置信度拦截: 识别结果不可靠时返回空, 由上层提示用户重说。
-    conf = first.get("confidence")
-    if isinstance(conf, (int, float)) and conf < _ASR_MIN_CONFIDENCE:
-        _logger.warning("ASR 置信度 %.2f 低于阈值 %.2f, 判定为低置信识别",
-                        conf, _ASR_MIN_CONFIDENCE)
+    # 归一化返回协议：dict 视为单结果；list 视为多段连续片段，按序拼接（B6-12）。
+    # 不再只取第一项，避免长音频被截断丢后续文本。
+    if isinstance(result, list):
+        items = [item for item in result if isinstance(item, dict)]
+    elif isinstance(result, dict):
+        items = [result]
+    else:
+        return ""
+    if not items:
+        return ""
+    text = "".join(_clean_text(item.get("text") or "") for item in items).strip()
+    # 低置信度拦截: 任一片段置信度过低即视为不可靠，由上层提示用户重说。
+    confs = [item.get("confidence") for item in items
+             if isinstance(item.get("confidence"), (int, float))]
+    if confs and min(confs) < _ASR_MIN_CONFIDENCE:
+        _logger.warning("ASR 最低置信度 %.2f 低于阈值 %.2f, 判定为低置信识别",
+                        min(confs), _ASR_MIN_CONFIDENCE)
         return ""
     # 转写后纠错: 农业术语"同音字漂移"修回标准写法（仅本地规则，不引入额外推理）
     return _apply_corrections(text)

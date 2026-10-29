@@ -101,11 +101,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useChatStore } from '@/stores/chat'
-import { chatApi } from '@/api'
+import { chatApi, healthApi } from '@/api'
 import { compressImage } from '@/utils/imageCompress'
 import { Close, Loading, Microphone, Camera, FirstAidKit } from '@element-plus/icons-vue'
 
@@ -124,6 +124,17 @@ const transcribing = ref(false)
 const interimText = ref('')
 const imageInput = ref<HTMLInputElement | null>(null)
 const currentDialect = ref('zh-CN')
+// 纯本地模式标记：默认按 true（保守），只有明确拿到 local_only=false 才允许浏览器实时识别。
+const localOnly = ref(true)
+
+onMounted(async () => {
+  try {
+    const health = await healthApi.check()
+    localOnly.value = health?.local_only !== false
+  } catch {
+    localOnly.value = true
+  }
+})
 
 const canSend = computed(() => {
   return inputText.value.trim().length > 0 || previewImages.value.length > 0
@@ -137,6 +148,13 @@ let mediaStream: MediaStream | null = null
 let audioChunks: Blob[] = []
 let shouldRestart = false
 let isManualStop = false
+let cancelTranscribe = false
+let recordAutoStopTimer: ReturnType<typeof setTimeout> | null = null
+
+// 录音边界：最长时长与累计体积上限（B6-13）。前端限制仅为体验兜底，
+// 真正的资源边界由后端 ASR 时长/大小上限负责。
+const MAX_RECORD_MS = 60000
+const MAX_RECORD_BYTES = 10 * 1024 * 1024
 
 const handleDialectCommand = (command: string) => {
   currentDialect.value = command
@@ -229,18 +247,35 @@ const startRecording = async () => {
 
   // 普通话优先使用浏览器实时识别，避免服务端 ASR 网络或 API 配置异常导致不可用。
   // 粤语、客家话仍提交服务端模型识别。
-  const useBrowserRecognition = currentDialect.value === 'zh-CN' && !!SpeechRecognition
+  // 纯本地模式（LOCAL_ONLY）下禁用浏览器实时识别：其音频会发往浏览器厂商的远端服务，
+  // 违反离线承诺；此时降级为上传服务端本地 ASR（B6-6）。
+  const useBrowserRecognition = currentDialect.value === 'zh-CN' && !!SpeechRecognition && !localOnly.value
   if (!useBrowserRecognition && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm'
       mediaRecorder = new MediaRecorder(mediaStream, { mimeType })
       audioChunks = []
-      mediaRecorder.ondataavailable = event => { if (event.data.size) audioChunks.push(event.data) }
+      let recordedBytes = 0
+      mediaRecorder.ondataavailable = event => {
+        if (event.data && event.data.size) {
+          audioChunks.push(event.data)
+          recordedBytes += event.data.size
+          if (recordedBytes > MAX_RECORD_BYTES) {
+            ElMessage.warning('录音体积过大，已自动停止')
+            stopRecording()
+          }
+        }
+      }
       mediaRecorder.onstop = transcribeRecording
-      mediaRecorder.start()
+      mediaRecorder.start(1000)  // 每秒取一片，便于统计累计体积
       isRecording.value = true
       interimText.value = currentDialect.value === 'yue' ? '粤语模式' : currentDialect.value === 'hakka' ? '客家话模式' : '普通话模式'
+      // 到达最长时长自动停止（B6-13）
+      recordAutoStopTimer = setTimeout(() => {
+        ElMessage.warning('已达最长录音时长，已自动停止')
+        stopRecording()
+      }, MAX_RECORD_MS)
       return
     } catch (error) {
       console.warn('录音初始化失败，尝试浏览器语音识别:', error)
@@ -341,6 +376,7 @@ const stopRecording = () => {
     mediaRecorder.stop()
     isRecording.value = false
     interimText.value = ''
+    if (recordAutoStopTimer) { clearTimeout(recordAutoStopTimer); recordAutoStopTimer = null }
     return
   }
 
@@ -360,6 +396,17 @@ const stopRecording = () => {
 }
 
 const transcribeRecording = async () => {
+  // 卸载/切账号等场景已置 cancelTranscribe：停止录音但不上传、不落库（B6-7）。
+  if (cancelTranscribe) {
+    cancelTranscribe = false
+    mediaStream?.getTracks().forEach(track => track.stop())
+    mediaStream = null
+    mediaRecorder = null
+    audioChunks = []
+    isRecording.value = false
+    interimText.value = ''
+    return
+  }
   const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' })
   mediaStream?.getTracks().forEach(track => track.stop())
   mediaStream = null
@@ -394,6 +441,9 @@ const toggleDiagnosisMode = () => {
 }
 
 onUnmounted(() => {
+  // 卸载即取消上传转写：置标志后停止录音，onstop 触发时不再上传（B6-7）。
+  cancelTranscribe = true
+  if (recordAutoStopTimer) { clearTimeout(recordAutoStopTimer); recordAutoStopTimer = null }
   if (recognition && isRecording.value) {
     isManualStop = true
     shouldRestart = false

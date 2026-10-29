@@ -775,14 +775,19 @@ async def transcribe_audio(
         raise HTTPException(status_code=400, detail="音频内容为空，请重新录音。")
     if dialect not in ("", "mandarin", "yue", "hakka"):
         raise HTTPException(status_code=400, detail="不支持该语音语言。")
+    from app.services.ai.local_asr import LocalASRProvider, ASRServiceError
+
     text = ""
+    service_error = None
 
     # 方言识别
     if dialect in ("yue", "hakka") and audio_bytes:
         try:
-            from app.services.ai.local_asr import LocalASRProvider
             local_asr = LocalASRProvider()
             text = await run_in_threadpool(local_asr.recognize, audio_bytes, dialect=dialect)
+        except ASRServiceError as e:
+            service_error = e
+            logger.warning("本地方言 ASR(%s) 服务不可用: %s", dialect, e)
         except Exception as e:
             logger.warning("本地方言 ASR(%s) 识别失败: %s", dialect, e, exc_info=True)
 
@@ -799,13 +804,18 @@ async def transcribe_audio(
     if not text and audio_bytes and dialect not in ("yue", "hakka"):
         # 允许非方言场景也走本地 ASR（默认按粤语模型，本地方言模型亦可识别普通话）
         try:
-            from app.services.ai.local_asr import LocalASRProvider
             text = await run_in_threadpool(LocalASRProvider().recognize, audio_bytes, dialect="mandarin")
+        except ASRServiceError as e:
+            service_error = e
+            logger.warning("本地通用 ASR 服务不可用: %s", e)
         except Exception as e:
             logger.warning("本地通用 ASR 识别失败: %s", e, exc_info=True)
 
     if not text:
-        raise HTTPException(status_code=422, detail="本地语音识别未能识别出内容，请使用文字输入或换一段更清晰的录音。")
+        # 服务级故障（模型不可用/推理超时/解码异常）与「没识别出内容」分别响应（B6-10）。
+        if service_error is not None:
+            raise HTTPException(status_code=503, detail="语音识别服务暂不可用，请稍后重试或改用文字输入。")
+        raise HTTPException(status_code=422, detail="语音识别未能识别出内容，请使用文字输入或换一段更清晰的录音。")
 
     # 转写结果仅作为草稿返回，由前端「确认发送」时落库一次，
     # 避免后端提前落库 + 小程序确认发送造成重复消息（B6-5）。
@@ -827,8 +837,9 @@ def synthesize_audio(
 
             audio_bytes = synthesize(request.text)
         except Exception as exc:
+            # 原始异常只进日志，不返回给客户端；用稳定文案 + 错误码（B6-11）。
             logger.warning("Local TTS failed: %s", exc)
-            return {"success": False, "error": f"本地语音合成失败：{exc}"}
+            return {"success": False, "error": "本地语音合成暂不可用，请稍后重试", "code": "tts_unavailable"}
     else:
         # 显式开启云端时才使用云端 TTS
         try:
@@ -846,7 +857,7 @@ def synthesize_audio(
                 logger.warning("Local TTS fallback failed: %s", exc)
 
     if not audio_bytes:
-        return {"success": False, "error": "语音合成不可用：请检查本地 TTS 引擎（espeak-ng / SAPI）"}
+        return {"success": False, "error": "语音合成暂不可用，请稍后重试", "code": "tts_unavailable"}
 
     import os
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)

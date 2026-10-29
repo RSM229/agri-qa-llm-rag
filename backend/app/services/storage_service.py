@@ -544,6 +544,140 @@ class StorageService:
             self.db.delete(item)
         self.db.commit()
 
+    # ------------------------------------------------------------------
+    # TTS 产物回收（B6-1 收尾）
+    # ------------------------------------------------------------------
+    TTS_FILENAME_PREFIX = "tts_"
+
+    def cleanup_tts_files(
+        self,
+        retention_hours: Optional[float] = None,
+        max_per_user: Optional[int] = None,
+        sweep_orphans: bool = True,
+        dry_run: bool = False,
+    ) -> Dict[str, int]:
+        """回收 TTS 合成产物，返回各类计数。
+
+        规则（三条，互不重叠计数）：
+        1) expired：文件 mtime 早于 now - retention_hours；
+        2) over_quota：同一用户按 mtime 新→旧排序，超出 max_per_user 的部分；
+        3) orphans：UPLOAD_DIR 下 tts_*.wav 但 FileMeta 无记录（B6-1 修复前遗留）。
+
+        时间基准统一用**文件 mtime**而非 DB created_at：MySQL 的
+        current_timestamp() 是服务器时区，SQLite 是 UTC，与本进程时钟可能差 8h，
+        用 DB 时间比较会把刚合成、正在播放的音频误判为超期。
+
+        删除统一走 file_cleanup 持久队列，删除失败的文件留在队列等下一轮，
+        不会出现「记录删了、文件还在」的错位；已不存在文件只清元数据。
+        """
+        from pathlib import Path
+        from app.config import settings
+
+        if retention_hours is None:
+            retention_hours = float(getattr(settings, "TTS_RETENTION_HOURS", 24.0))
+        if max_per_user is None:
+            max_per_user = int(getattr(settings, "TTS_MAX_FILES_PER_USER", 50))
+
+        root = Path(settings.UPLOAD_DIR).resolve()
+        if not root.exists():
+            return {"expired": 0, "over_quota": 0, "orphans": 0, "failed": 0}
+
+        cutoff_ts = datetime.now().timestamp() - retention_hours * 3600.0
+        prefix = self.TTS_FILENAME_PREFIX
+
+        def _safe_path(name: str):
+            """只认 UPLOAD_DIR 根目录下的文件，防路径穿越。"""
+            path = (root / name).resolve()
+            return path if path.parent == root else None
+
+        def _mtime(path) -> Optional[float]:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return None
+
+        # 只取文件名前缀匹配，LIKE 的 `_` 是通配符，必须在 Python 侧再精确判一次。
+        metas = [
+            m for m in self.db.query(FileMeta).filter(
+                FileMeta.filename.like(f"{prefix}%")
+            ).all()
+            if (m.filename or "").startswith(prefix)
+        ]
+
+        expired_ids, over_quota_ids, vanished_ids = [], [], []
+        per_user: Dict[str, list] = {}
+        known_names = set()
+
+        for meta in metas:
+            path = _safe_path(meta.filename)
+            if path is None:
+                continue  # 记录指向目录外，交给人工排查，不自动删
+            known_names.add(meta.filename)
+            mtime = _mtime(path)
+            if mtime is None:
+                vanished_ids.append(meta.id)  # 文件已不在，只清元数据
+                continue
+            per_user.setdefault(meta.user_id, []).append((mtime, meta.id))
+            if mtime < cutoff_ts:
+                expired_ids.append(meta.id)
+
+        # 超量：每用户保留最新 N 份（超期的已单独计数，不重复计入超量）
+        expired_set = set(expired_ids)
+        for items in per_user.values():
+            items.sort(key=lambda x: x[0], reverse=True)
+            for _mtime_val, meta_id in items[max_per_user:]:
+                if meta_id not in expired_set:
+                    over_quota_ids.append(meta_id)
+
+        delete_ids = expired_ids + over_quota_ids
+        delete_names = [m.filename for m in metas if m.id in set(delete_ids)]
+
+        orphan_names = []
+        if sweep_orphans:
+            for path in root.glob(f"{prefix}*.wav"):
+                if path.name in known_names or not path.is_file():
+                    continue
+                mtime = _mtime(path)
+                if mtime is not None and mtime < cutoff_ts:
+                    orphan_names.append(path.name)
+
+        result = {
+            "expired": len(expired_ids),
+            "over_quota": len(over_quota_ids),
+            "orphans": len(orphan_names),
+            "failed": 0,
+            "vanished": len(vanished_ids),
+        }
+        if dry_run:
+            return result
+
+        # 元数据：文件已不在的直接删；待回收的先进队列再删，保证队列先落库。
+        if vanished_ids:
+            self.db.query(FileMeta).filter(FileMeta.id.in_(vanished_ids)).delete(
+                synchronize_session=False
+            )
+
+        pending_names = delete_names + orphan_names
+        if pending_names:
+            for name in pending_names:
+                self.db.add(FileCleanup(id=str(uuid.uuid4()), filename=name))
+            if delete_ids:
+                self.db.query(FileMeta).filter(FileMeta.id.in_(delete_ids)).delete(
+                    synchronize_session=False
+                )
+        self.db.commit()
+
+        if pending_names:
+            # 队列里可能还有历史积压，limit 按本次增量放大；删不掉的（文件被占用）
+            # 会留在队列，等下一轮周期任务继续尝试。
+            self.retry_file_cleanup(limit=max(100, len(pending_names)))
+            result["failed"] = sum(
+                1 for item in self.db.query(FileCleanup).all()
+                if item.filename in set(pending_names)
+            )
+
+        return result
+
     # Favorites
     def create_favorite(self, **kwargs) -> Favorite:
         favorite = Favorite(id=str(uuid.uuid4()), **kwargs)

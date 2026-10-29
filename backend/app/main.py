@@ -2,7 +2,7 @@
 # torch 必须在任何 sklearn 导入前完成加载, 因此放在最先 import。
 import os  # noqa: E402
 import logging  # noqa: E402
-from contextlib import asynccontextmanager  # noqa: E402
+from contextlib import asynccontextmanager, suppress  # noqa: E402
 
 try:
     import torch  # noqa: F401
@@ -21,6 +21,47 @@ from app.config import settings
 from app.services.inference_guard import InferenceGuardMiddleware
 
 logger = logging.getLogger(__name__)
+
+
+def _run_tts_cleanup_once() -> dict:
+    """同步执行一次 TTS 产物回收（B6-1）。周期任务在线程池里调它。"""
+    from app.database import SessionLocal
+    from app.services.storage_service import StorageService
+
+    db = SessionLocal()
+    try:
+        return StorageService(db).cleanup_tts_files()
+    finally:
+        db.close()
+
+
+async def _tts_cleanup_loop() -> None:
+    """后台周期性回收旧 TTS 合成产物。
+
+    合成音频是一次性播报产物（每问一次就落一份 wav），只登记不回收会吃满
+    UPLOAD_DIR。这里按 TTS_RETENTION_HOURS 超期 + TTS_MAX_FILES_PER_USER 超量
+    两条规则回收，并顺带清扫 B6-1 修复前遗留的无元数据孤儿文件。
+    多 worker 同时跑是幂等的：删除走 file_cleanup 队列，删不掉的留给下一轮。
+    """
+    import asyncio
+
+    interval = float(settings.TTS_CLEANUP_INTERVAL_SEC)
+    # 错开启动高峰（此时本地 ASR 预热正在抢 CPU/磁盘），首次延后 60s 或半周期。
+    await asyncio.sleep(min(60.0, interval))
+    while True:
+        try:
+            stats = await asyncio.to_thread(_run_tts_cleanup_once)
+            if any(stats.get(k) for k in ("expired", "over_quota", "orphans")):
+                logger.info(
+                    "TTS 产物回收：超期 %s、超量 %s、孤儿 %s、失败 %s",
+                    stats.get("expired"), stats.get("over_quota"),
+                    stats.get("orphans"), stats.get("failed"),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 清理失败不能影响服务
+            logger.warning("TTS 产物回收失败：%s", exc)
+        await asyncio.sleep(interval)
 
 
 @asynccontextmanager
@@ -45,7 +86,29 @@ async def lifespan(_app: FastAPI):
             )
     except Exception as exc:  # 预热失败不能拖垮服务启动
         logger.warning("本地 ASR 预热启动失败：%s", exc)
+
+    cleanup_task = None
+    _asyncio = None
+    try:
+        if settings.TTS_CLEANUP_ENABLED:
+            import asyncio as _asyncio
+
+            cleanup_task = _asyncio.create_task(_tts_cleanup_loop())
+            logger.info(
+                "TTS 产物回收已启动（保留 %.1fh，单用户上限 %s 份，周期 %.0fs）",
+                settings.TTS_RETENTION_HOURS, settings.TTS_MAX_FILES_PER_USER,
+                settings.TTS_CLEANUP_INTERVAL_SEC,
+            )
+    except Exception as exc:
+        logger.warning("TTS 产物回收任务启动失败：%s", exc)
+
     yield
+
+    if cleanup_task is not None:
+        cleanup_task.cancel()
+        # CancelledError 继承 BaseException，不能用 except Exception 兜。
+        with suppress(BaseException):
+            await cleanup_task
 
 
 # Schema changes are run explicitly with python -m app.database.

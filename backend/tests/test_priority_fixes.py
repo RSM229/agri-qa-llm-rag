@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, UploadFile
 from app.services.rag.references import ReferenceFilter, format_references, reference_footer
-from app.services.ai.local_asr import LocalASRProvider, _guess_suffix
+from app.services.ai.local_asr import LocalASRProvider, ASRServiceError, _guess_suffix
 from app.routers.chat import transcribe_audio
 
 
@@ -58,6 +58,24 @@ class PriorityFixTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 422)
         self.assertEqual(recognize.call_count, 1)
         storage.return_value.add_message.assert_not_called()
+
+    @patch("app.services.ai.local_asr.LocalASRProvider.recognize",
+           side_effect=ASRServiceError("模型不可用"))
+    @patch("app.routers.chat.StorageService")
+    def test_asr_service_error_maps_to_503(self, storage, recognize):
+        # 服务级故障（模型不可用）应与「没识别出内容」区分，返回 503 而非 422（B6-10）。
+        with self.assertRaises(HTTPException) as error:
+            self.call_audio(b"RIFFtest")
+        self.assertEqual(error.exception.status_code, 503)
+
+    @patch("app.services.ai.local_asr._load_engine")
+    def test_multi_segment_results_are_joined(self, load):
+        # 多连续片段应按序拼接，不再只取第一项（B6-12）。
+        load.return_value.generate.return_value = [
+            {"text": "<|yue|>第一段", "confidence": 0.9},
+            {"text": "第二段", "confidence": 0.9},
+        ]
+        self.assertEqual(LocalASRProvider().recognize(b"RIFFtest", "yue"), "第一段第二段")
 
     @patch("app.services.ai.local_asr._load_engine")
     def test_yue_and_mandarin_have_explicit_languages(self, load):

@@ -167,7 +167,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { ref, watch, nextTick, onUnmounted } from 'vue'
 import type { Message, Citation } from '@/types'
 import { ElMessage } from 'element-plus'
 import { User, ChatDotRound, ArrowRight, ArrowDown, VideoPlay, CopyDocument, Star, CollectionTag } from '@element-plus/icons-vue'
@@ -236,6 +236,8 @@ const expandedSources = ref<string[]>([])
 const speakingId = ref<string | null>(null)
 const audioElement = ref<HTMLAudioElement | null>(null)
 const isBrowserTTS = ref(false)
+// 播放版本号：每次开始/停止朗读自增，迟到合成响应据此丢弃，避免停止后重播（B6-8）。
+let speakReqSeq = 0
 
 watch(
   () => [props.messages.length, props.isTyping],
@@ -344,6 +346,8 @@ const copyMessage = async (content: string) => {
 
 const speakMessage = async (message: Message) => {
   if (speakingId.value === message.id) {
+    // 停止：自增版本号，使在途合成响应失效，防止迟到响应重新播放（B6-8）。
+    speakReqSeq++
     if (audioElement.value) {
       audioElement.value.pause()
       audioElement.value = null
@@ -356,11 +360,14 @@ const speakMessage = async (message: Message) => {
     return
   }
 
+  const reqId = ++speakReqSeq
   speakingId.value = message.id
   isBrowserTTS.value = false
 
   try {
     const result = await chatApi.synthesizeAudio(message.content)
+    // 迟到响应：期间已停止或切换到其它消息，直接丢弃，不播放（B6-8）。
+    if (reqId !== speakReqSeq || speakingId.value !== message.id) return
     if (result.success && result.url) {
       audioElement.value = new Audio(result.url)
       audioElement.value.onended = () => {
@@ -388,6 +395,7 @@ const speakMessage = async (message: Message) => {
       speechSynthesis.speak(utterance)
     }
   } catch (error) {
+    if (reqId !== speakReqSeq) return
     console.error('语音播放失败:', error)
     speakingId.value = null
     isBrowserTTS.value = false
@@ -397,6 +405,20 @@ const speakMessage = async (message: Message) => {
 const showFeedback = (messageId: string) => {
   emit('feedback', messageId)
 }
+
+// 卸载时统一停止播放并让在途合成失效，避免离开页面后仍出声或回调（B6-8）。
+onUnmounted(() => {
+  speakReqSeq++
+  if (audioElement.value) {
+    audioElement.value.pause()
+    audioElement.value = null
+  }
+  if (isBrowserTTS.value) {
+    speechSynthesis.cancel()
+    isBrowserTTS.value = false
+  }
+  speakingId.value = null
+})
 </script>
 
 <style scoped>

@@ -7,6 +7,24 @@ from app.services.ai.provider import BaseProvider
 from app.config import settings
 
 
+_TTS_MAX_BYTES = 20 * 1024 * 1024  # 20MB：异常大响应直接拒绝
+
+
+def _validate_tts_audio(content: bytes, content_type: str = "") -> bytes:
+    """校验云端 TTS 响应确为音频，拒绝空/超大/JSON-HTML 错误体（B6-14）。"""
+    if not content:
+        raise ValueError("TTS 上游返回空音频")
+    if len(content) > _TTS_MAX_BYTES:
+        raise ValueError("TTS 上游返回音频过大")
+    ct = (content_type or "").lower()
+    if content[:4] == b"RIFF":
+        return content
+    if ct.startswith("audio/"):
+        return content
+    # 非 audio 且非 RIFF：很可能是 JSON/HTML 错误体，拒绝当作 WAV 保存。
+    raise ValueError("TTS 上游返回非音频内容")
+
+
 class TongyiProvider(BaseProvider):
     def __init__(
         self,
@@ -201,7 +219,11 @@ class TongyiProvider(BaseProvider):
         if data.get("output", {}).get("audio", {}).get("url"):
             audio_url = data["output"]["audio"]["url"]
             audio_response = await self.client.get(audio_url)
-            return audio_response.content
+            audio_response.raise_for_status()
+            return _validate_tts_audio(
+                audio_response.content,
+                audio_response.headers.get("content-type", ""),
+            )
         return b""
 
     async def close(self):
@@ -302,7 +324,9 @@ class TongyiSyncProvider:
             headers=headers,
         )
         response.raise_for_status()
-        return response.content
+        return _validate_tts_audio(
+            response.content, response.headers.get("content-type", "")
+        )
 
     def close(self):
         self.client.close()
