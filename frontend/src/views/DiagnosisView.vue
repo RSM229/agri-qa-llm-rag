@@ -15,6 +15,9 @@
             <div class="card-header">
               <span>新建诊断</span>
               <el-tag v-if="chatStore.currentDiagnosis?.status === 'completed'" type="success">已完成</el-tag>
+              <el-tag v-else-if="chatStore.currentDiagnosis?.status === 'failed'" type="danger">生成失败，请重新诊断</el-tag>
+              <el-tag v-else-if="chatStore.currentDiagnosis?.status === 'inconclusive'" type="warning">信息不足，无法确定</el-tag>
+              <el-tag v-else-if="chatStore.currentDiagnosis?.status === 'reviewed'" type="success">已复核</el-tag>
               <el-tag v-else-if="chatStore.currentDiagnosis?.status === 'need_more_info'" type="warning">问诊中</el-tag>
               <el-tag v-else type="info">进行中</el-tag>
             </div>
@@ -22,7 +25,15 @@
 
           <el-form :model="form" label-width="100px" class="diagnosis-form">
             <el-form-item label="作物" prop="crop">
-              <el-select v-model="form.crop" placeholder="请选择或输入作物" filterable clearable style="width: 100%">
+              <el-select
+                v-model="form.crop"
+                placeholder="请选择或输入作物"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                style="width: 100%"
+              >
                 <el-option v-for="crop in commonCrops" :key="crop" :label="crop" :value="crop" />
               </el-select>
             </el-form-item>
@@ -32,9 +43,21 @@
                 type="textarea"
                 v-model="form.symptoms"
                 :rows="4"
-                placeholder="请详细描述症状，例如：叶片出现黄色斑点，边缘枯焦，逐渐扩大..."
+                placeholder="例如：下部叶片先出现黄色小斑点，边缘枯焦，5 天内蔓延到整株，早晚潮湿时叶背有灰黑色霉层"
                 @keyup.enter="handleStartDiagnosis"
               />
+              <div class="field-tip">
+                写清三点更准：<b>哪个部位</b>（叶/茎/果/根）· <b>什么表现</b>（发黄、斑点、卷曲、霉层、腐烂、萎蔫）· <b>多久了</b>、扩散快不快
+              </div>
+              <div class="symptom-hints">
+                <span class="hints-caption">常见症状：</span>
+                <el-check-tag
+                  v-for="hint in SYMPTOM_PRESETS"
+                  :key="hint"
+                  :checked="isSymptomActive(hint)"
+                  @change="toggleSymptom(hint)"
+                >{{ hint }}</el-check-tag>
+              </div>
             </el-form-item>
 
             <el-collapse v-model="optionalInfoOpen" class="optional-info">
@@ -78,9 +101,9 @@
 
             <el-form-item>
               <el-button type="primary" size="large" :loading="diagnosing" @click="handleStartDiagnosis" style="width: 100%">
-              <el-icon v-if="!chatStore.currentDiagnosis || chatStore.currentDiagnosis.status === 'completed'"><FirstAidKit /></el-icon>
+              <el-icon v-if="!chatStore.currentDiagnosis || isTerminalDiagnosis"><FirstAidKit /></el-icon>
                 <el-icon v-else><Refresh /></el-icon>
-                {{ !chatStore.currentDiagnosis || chatStore.currentDiagnosis.status === 'completed' ? '开始诊断' : '继续问诊' }}
+                {{ !chatStore.currentDiagnosis || isTerminalDiagnosis ? '开始诊断' : '继续问诊' }}
               </el-button>
             </el-form-item>
           </el-form>
@@ -89,24 +112,38 @@
           <!-- 问诊问题 -->
           <div v-if="chatStore.currentDiagnosis?.status === 'need_more_info' && chatStore.currentDiagnosis.questions?.length" class="questions-section">
             <h4>再补充几个关键信息，系统将直接生成诊断结果：</h4>
-            <el-form :model="answers" class="answers-form">
-              <el-form-item v-for="(_q, idx) in chatStore.currentDiagnosis.questions" :key="idx" :label="`问题 ${idx + 1}`">
-                <el-input v-model="answers[`q${idx}`]" type="textarea" :rows="2" placeholder="请输入您的回答" />
-              </el-form-item>
-              <el-form-item>
+            <p class="questions-sub">答不上来就点下面的「常见情况」快速填入；只答一个问题也能生成结果。</p>
+            <div class="answers-form">
+              <div v-for="(q, idx) in chatStore.currentDiagnosis.questions" :key="idx" class="answer-item">
+                <div class="answer-question">
+                  <span class="answer-index">{{ idx + 1 }}</span>
+                  <span class="answer-text">{{ q }}</span>
+                </div>
+                <el-input v-model="answers[`q${idx}`]" type="textarea" :rows="2" :placeholder="answerPlaceholder(q)" />
+                <div class="answer-hints">
+                  <span class="hints-caption">常见情况：</span>
+                  <el-check-tag
+                    v-for="hint in answerHints(q)"
+                    :key="hint"
+                    :checked="isHintActive(idx, hint)"
+                    @change="toggleHint(idx, hint)"
+                  >{{ hint }}</el-check-tag>
+                </div>
+              </div>
+              <div class="answer-actions">
                 <el-button type="primary" :loading="diagnosing" @click="submitAnswers">提交回答</el-button>
                 <el-button plain :disabled="diagnosing" @click="skipQuestions">跳过，直接生成结果</el-button>
-              </el-form-item>
-            </el-form>
+              </div>
+            </div>
           </div>
         </el-card>
 
         <!-- 诊断结果 -->
-        <el-card v-if="chatStore.currentDiagnosis?.status === 'completed' && chatStore.currentDiagnosis.final_diagnosis" class="result-card">
+        <el-card v-if="isTerminalDiagnosis && chatStore.currentDiagnosis?.final_diagnosis" class="result-card">
           <template #header>
             <div class="card-header">
               <span>诊断结果</span>
-              <el-tag :type="getConfidenceType(chatStore.currentDiagnosis.confidence)">
+              <el-tag v-if="chatStore.currentDiagnosis.status !== 'inconclusive'" :type="getConfidenceType(chatStore.currentDiagnosis.confidence)">
                 可信度 {{ (chatStore.currentDiagnosis.confidence * 100).toFixed(0) }}%
               </el-tag>
             </div>
@@ -180,7 +217,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onMounted } from 'vue'
+import { ref, reactive, watch, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useChatStore } from '@/stores/chat'
 import { knowledgeApi, chatApi } from '@/api'
@@ -191,6 +228,7 @@ import { useRoute, useRouter } from 'vue-router'
 import DOMPurify from 'dompurify'
 
 const chatStore = useChatStore()
+const isTerminalDiagnosis = computed(() => ['completed', 'inconclusive', 'reviewed', 'failed'].includes(chatStore.currentDiagnosis?.status || ''))
 const route = useRoute()
 const router = useRouter()
 
@@ -208,12 +246,94 @@ const activeNames = ref<string[]>(['0'])
 const optionalInfoOpen = ref<string[]>([])
 const recommendedKnowledge = ref<any[]>([])
 
+// 作物选项：与知识库/图像模型的类目命名保持一致（统一用「番茄」，不收「西红柿」别名，
+// 避免按作物统计时被拆成两类；别名靠 allow-create 手工输入即可）。
 const commonCrops = [
-  '水稻', '小麦', '玉米', '番茄', '黄瓜', '辣椒', '茄子', '西红柿',
+  '水稻', '小麦', '玉米', '番茄', '黄瓜', '辣椒', '茄子',
   '柑橘', '苹果', '葡萄', '香蕉', '荔枝', '龙眼', '芒果',
   '花生', '大豆', '棉花', '油菜', '甘蔗', '马铃薯', '红薯',
   '生姜', '大蒜', '洋葱', '白菜', '菠菜', '芹菜', '莴笋', '韭菜',
 ]
+
+// 追问的「常见情况」快捷选项：按问题关键词归类，点选后以「；」拼进答案框。
+// 只做引导填空用，最终仍以用户在文本框里写的内容为准。
+const ANSWER_HINT_RULES: Array<{ test: RegExp; hints: string[]; placeholder: string }> = [
+  {
+    test: /温|湿|天气|阴雨|气候|季节|通风|棚/,
+    hints: ['连续阴雨', '高温高湿', '近期干旱', '昼夜温差大', '大棚密闭不通风'],
+    placeholder: '如：连续一周阴雨，白天 28℃ 夜间 22℃，棚内湿度 85%',
+  },
+  {
+    test: /部位|表现|症状|叶片|叶背|果实|茎|根|斑点|颜色|形态|霉|腐烂/,
+    hints: ['叶片发黄', '叶片有斑点', '叶片卷曲皱缩', '叶背有霉层', '果实腐烂', '茎基部发黑', '整株萎蔫'],
+    placeholder: '如：下部叶片先出现黄色小斑点，边缘枯焦，叶背有灰黑色霉层',
+  },
+  {
+    test: /药|喷施|防治|施肥|处理/,
+    hints: ['未用过药', '用过杀菌剂无效', '用过杀虫剂无效', '近期施过氮肥'],
+    placeholder: '如：3 天前喷过一次多菌灵，没有效果',
+  },
+  {
+    test: /品种|生育期|苗期|生长期|移栽|播|种植/,
+    hints: ['苗期', '分蘖/拔节期', '开花期', '结果期', '采收期'],
+    placeholder: '如：移栽后 20 天，处于分蘖期',
+  },
+  {
+    test: /范围|蔓延|扩散|多少|几株|面积|发生/,
+    hints: ['个别植株', '局部一片', '全田普遍', '近 3 天快速扩散', '一直缓慢发生'],
+    placeholder: '如：先从田块东侧几株开始，3 天内扩散到约三分之一',
+  },
+  {
+    test: /土壤|水分|灌溉|排水|地势/,
+    hints: ['地势低洼积水', '沙壤土', '黏重土', '近期大水漫灌'],
+    placeholder: '如：地势低洼，雨后积水 1~2 天',
+  },
+  {
+    test: /虫|飞虫|蛀|虫粪|卵/,
+    hints: ['见到小飞虫', '叶背有虫卵', '有蛀孔或虫粪', '未见虫体'],
+    placeholder: '如：叶背有成片白色小飞虫，碰一下会飞起来',
+  },
+]
+
+const answerHints = (question: string): string[] => {
+  const rule = ANSWER_HINT_RULES.find((r) => r.test.test(question))
+  return rule ? rule.hints.slice(0, 5) : ['不清楚', '无明显异常']
+}
+
+const answerPlaceholder = (question: string): string => {
+  const rule = ANSWER_HINT_RULES.find((r) => r.test.test(question))
+  return rule ? rule.placeholder : '可简写，多个情况用「；」隔开'
+}
+
+const splitAnswer = (value: string): string[] =>
+  (value || '').split(/[；;，,]/).map((s) => s.trim()).filter(Boolean)
+
+// 症状描述里的一键短语，点一下追加、再点取消，避免用户只会写「叶子发黄」
+const SYMPTOM_PRESETS = [
+  '叶片发黄', '叶片有斑点', '叶片卷曲皱缩', '叶片枯焦',
+  '叶背有灰白霉层', '水渍状斑', '整株萎蔫', '果实腐烂', '茎基部发黑',
+]
+
+const isSymptomActive = (hint: string): boolean => splitAnswer(form.symptoms).includes(hint)
+
+const toggleSymptom = (hint: string) => {
+  const parts = splitAnswer(form.symptoms)
+  const at = parts.indexOf(hint)
+  if (at >= 0) parts.splice(at, 1)
+  else parts.push(hint)
+  form.symptoms = parts.join('；')
+}
+
+const isHintActive = (idx: number, hint: string): boolean => splitAnswer(answers[`q${idx}`]).includes(hint)
+
+const toggleHint = (idx: number, hint: string) => {
+  const key = `q${idx}`
+  const parts = splitAnswer(answers[key])
+  const at = parts.indexOf(hint)
+  if (at >= 0) parts.splice(at, 1)
+  else parts.push(hint)
+  answers[key] = parts.join('；')
+}
 
 onMounted(async () => {
   const diagnosisId = route.query.diagId
@@ -297,7 +417,16 @@ const submitAnswers = async () => {
   if (diagnosing.value) return
   if (!chatStore.currentDiagnosis?.id) return
 
-  const userResponse = Object.values(answers).join('；')
+  // 按问题顺序拼成「问：… 答：…」，只带答过的问题；这样后端拿到的是成对信息，
+  // 不会因为只答第 2 题而丢掉它对应的是哪个问题。
+  const questions = chatStore.currentDiagnosis.questions || []
+  const pairs = questions
+    .map((q, idx) => ({ q, a: (answers[`q${idx}`] || '').trim() }))
+    .filter((item) => item.a)
+    .map((item) => `问：${item.q} 答：${item.a}`)
+  const userResponse = pairs.length
+    ? pairs.join('；')
+    : Object.values(answers).map((v) => (v || '').trim()).filter(Boolean).join('；')
   if (!userResponse.trim()) {
     ElMessage.warning('请至少回答一个问题')
     return
@@ -324,7 +453,7 @@ const skipQuestions = async () => {
   try {
     await chatStore.continueDiagnosis(chatStore.currentDiagnosis.id, '', true)
     Object.keys(answers).forEach(k => answers[k] = '')
-    ElMessage.success('已跳过补充问诊，诊断结果已生成')
+    ElMessage.warning('已结束追问，信息不足时建议咨询农技人员复核')
   } catch (error) {
     console.error('跳过补充问诊失败:', error)
     ElMessage.error('生成诊断结果失败，请重试')
@@ -363,14 +492,16 @@ const viewKnowledgeDetail = (knowledge: any) => {
   router.push(`/knowledge/${knowledge.id}`)
 }
 
-const saveToSession = () => {
-  if (chatStore.currentDiagnosis?.final_diagnosis) {
-    chatStore.sendMessageStream(
-      chatStore.currentSessionId!,
-      `【诊断报告】\n${chatStore.currentDiagnosis.final_diagnosis}`
-    )
-    ElMessage.success('已保存到当前对话')
-  }
+const saveToSession = async () => {
+  const id = chatStore.currentDiagnosis?.id
+  if (!id) return
+  try {
+    const saved = await chatApi.getDiagnosis(id)
+    if (!saved.final_diagnosis) return ElMessage.warning('诊断尚未完成')
+    await chatStore.selectSession(saved.session_id)
+    router.push('/')
+    ElMessage.success('报告已随诊断保存到对话')
+  } catch { ElMessage.error('确认保存状态失败，请重试') }
 }
 
 const startNewDiagnosis = () => {
@@ -383,29 +514,40 @@ const startNewDiagnosis = () => {
   Object.keys(answers).forEach(k => delete answers[k])
 }
 
-const exportDiagnosis = () => {
+const exportDiagnosis = async () => {
   if (!chatStore.currentDiagnosis) return
+  try {
+  const saved = await chatApi.getDiagnosis(chatStore.currentDiagnosis.id)
   const content = `农业病虫害诊断报告
 ===================
-作物: ${form.crop}
-症状: ${form.symptoms}
-环境: ${form.conditions}
-用药: ${form.medications}
+作物: ${saved.crop}
+症状: ${(saved.symptoms || []).join("；")}
+环境: ${saved.conditions || ""}
+用药: ${saved.medications || ""}
 
 诊断结果:
-${chatStore.currentDiagnosis.final_diagnosis}
+${saved.final_diagnosis}
 
-可信度: ${(chatStore.currentDiagnosis.confidence * 100).toFixed(0)}%
-生成时间: ${new Date().toLocaleString('zh-CN')}
+防治建议:
+${saved.treatment_advice || ""}
+
+预防建议:
+${saved.prevention_advice || ""}
+
+可信度: ${((saved.confidence || 0) * 100).toFixed(0)}%
+诊断时间: ${new Date(saved.created_at).toLocaleString('zh-CN')}
+导出时间: ${new Date().toLocaleString('zh-CN')}
+审核版本: ${saved.version}
 `
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `诊断报告_${form.crop}_${Date.now()}.txt`
+  a.download = `诊断报告_${saved.crop}_${Date.now()}.txt`
   a.click()
   URL.revokeObjectURL(url)
   ElMessage.success('报告已导出')
+  } catch { ElMessage.error('报告读取失败，请重试') }
 }
 
 // 监听诊断状态变化，自动加载推荐知识
@@ -433,7 +575,23 @@ watch(() => chatStore.currentDiagnosis?.candidates, (newVal) => {
 
 .questions-section { margin-top: 20px; padding-top: 20px; border-top: 1px solid #e8e8e8; }
 .questions-section h4 { margin: 0 0 16px; color: #1a1a1a; }
-.answers-form .el-form-item { margin-bottom: 12px; }
+.questions-sub { margin: -8px 0 16px; font-size: 13px; line-height: 1.6; color: #909399; }
+.answer-item { margin-bottom: 18px; }
+.answer-question { display: flex; gap: 8px; margin-bottom: 8px; font-size: 14px; line-height: 1.6; color: #1a1a1a; }
+.answer-index {
+  flex: none; width: 20px; height: 20px; margin-top: 2px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--el-color-primary); color: #fff; font-size: 12px;
+}
+.answer-text { font-weight: 500; }
+.answer-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.hints-caption { font-size: 12px; color: #909399; }
+.answer-hints .el-check-tag { font-size: 12px; font-weight: 400; }
+.answer-actions { display: flex; gap: 12px; }
+.field-tip { width: 100%; margin-top: 6px; font-size: 12px; line-height: 1.7; color: #909399; }
+.field-tip b { font-weight: 500; color: #606266; }
+.symptom-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin-top: 8px; }
+.symptom-hints .el-check-tag { font-size: 12px; font-weight: 400; }
 
 .diagnosis-result { padding: 16px 0; line-height: 1.8; }
 .result-actions { display: flex; gap: 12px; margin-top: 16px; justify-content: flex-end; }
