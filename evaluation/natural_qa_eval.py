@@ -71,11 +71,20 @@ def _page_text(src: str) -> str:
     return text
 
 
-def _answer_available(src: str, keys, need: int = 2) -> bool:
-    """返回页是否真实包含足够多的答案关键实体（默认 >=2 个）。"""
+def _answer_available(keys, need: int = 2, src: str = "", text: str = "") -> bool:
+    """text(或 src 对应整页)是否真实包含足够多的答案关键实体(默认 >=2 个)。
+
+    scope 决定基准文本:
+      - text 非空 → 用检索命中的 **chunk 原文**,即模型实际注入的内容(诚实口径);
+      - 否则回落到 src 对应**整页**(旧口径,会高估:答案可能在同页其他段落,
+        而该段落并未进入 prompt)。
+    实测 117 条差距:answer@1 整页 88.03/88.89% vs chunk 70.94/74.36%
+    (高估 14.5~17.1pp);本地模式再截断到 LOCAL_CONTEXT_CHARS=300 字后
+    更低(65.81/67.52%,高估 21.4~22.2pp)。
+    """
     if not keys:
         return False
-    n = _norm(_page_text(src))
+    n = _norm(text if text else _page_text(src))
     if not n:
         return False
     return sum(1 for k in keys if _norm(k) in n) >= need
@@ -87,9 +96,19 @@ def _hit(keys_expected, got_keys, k):
     return bool(top & keys_expected)
 
 
-def _answer_at(docs, keys, k, need: int = 2):
-    """answer@k：top-k 中任一页真实包含答案关键实体即算可得。"""
-    return any(_answer_available(d.get("source", ""), keys, need) for d in docs[:k])
+def _answer_at(docs, keys, k, need: int = 2, scope: str = "chunk"):
+    """answer@k：top-k 中任一页真实包含答案关键实体即算可得。
+
+    scope="chunk"(默认,诚实)用检索块原文;"page"(旧口径)读整页,会高估。
+    """
+    for d in docs[:k]:
+        if scope == "page":
+            if _answer_available(keys, need, src=d.get("source", "")):
+                return True
+        else:
+            if _answer_available(keys, need, text=d.get("text", "")):
+                return True
+    return False
 
 
 def main():
@@ -98,6 +117,9 @@ def main():
     ap.add_argument("--name", default="natural")
     ap.add_argument("--rerank-only", action="store_true", help="只跑两阶段（省一半时间）")
     ap.add_argument("--initial-k", type=int, default=None, help="默认取 settings.RAG_INITIAL_K")
+    ap.add_argument("--answer-scope", choices=["chunk", "page"], default="chunk",
+                    help="answer@k 的判定基准。chunk(默认,诚实)=检索块原文即模型实际注入内容;"
+                         "page(旧口径)=整页原文,会高估 14.5~22.2pp(实测)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -110,6 +132,8 @@ def main():
     wiki_sources = BASE / "agri-wiki" / "wiki" / "sources"
     alias = load_source_alias(str(wiki_sources))
     print(f"[nat] 来源别名表 = {len(alias)} 条")
+    print(f"[nat] answer@k 基准 = {args.answer_scope}"
+          f"{'(整页口径,已知会高估)' if args.answer_scope == 'page' else '(模型实际所见)'}")
     print(f"[nat] 生产配置: RAG_TOP_K={settings.RAG_TOP_K} RAG_INITIAL_K={settings.RAG_INITIAL_K} "
           f"RAG_RERANK={settings.RAG_RERANK} NAMED_SUBJECT_MODE={os.environ.get('RAG_NAMED_SUBJECT_MODE', 'soft(默认)')}")
 
@@ -146,7 +170,7 @@ def main():
                 h = _hit(exp_keys, keys, k)
                 stat[tag][f"hit{k}"] += int(h)
                 rec[tag][f"hit{k}"] = h
-                a = _answer_at(docs, akeys, k)
+                a = _answer_at(docs, akeys, k, scope=args.answer_scope)
                 stat[tag][f"ans{k}"] += int(a)
                 rec[tag][f"ans{k}"] = a
             rec[tag]["got"] = [d.get("source", "") for d in docs]
@@ -164,6 +188,10 @@ def main():
         "samples": n,
         "alias_entries": len(alias),
         "initial_k": initial_k,
+        "answer_scope": args.answer_scope,
+        "answer_scope_note": (
+            "chunk=检索块原文(模型实际注入内容,诚实口径)" if args.answer_scope == "chunk"
+            else "page=整页原文(旧口径,已知高估 14.5~22.2pp,仅用于与历史数据对照)"),
         "config": {
             "B_纯向量": {f"hit@{k}": round(stat["B"][f"hit{k}"] / n * 100, 2) for k in (1, 3, 5)},
             "C_两阶段重排": {f"hit@{k}": round(stat["C"][f"hit{k}"] / n * 100, 2) for k in (1, 3, 5)},
@@ -201,7 +229,9 @@ def main():
     print("\n=== 自然提问集检索质量（人工编写，非模板生成）===")
     print(f"样本 n={n}")
     print("  指标说明: hit@k = 严格来源匹配（学术口径）"
-          " | answer@k = 返回页真实含答案关键实体（用户口径）")
+          " | answer@k = 返回内容真实含答案关键实体（用户口径）")
+    print(f"  ⚠️ answer@k 基准 = {args.answer_scope}"
+          f"{'（整页原文，已知高估 14.5~22.2pp，勿对外引用）' if args.answer_scope == 'page' else '（检索块原文=模型实际注入内容，诚实口径）'}")
     for tag, label in (("B", "普通RAG(B) 纯向量"), ("C", "本系统(C) 两阶段重排")):
         cfg_key = "B_纯向量" if tag == "B" else "C_两阶段重排"
         c = summary["config"][cfg_key]
