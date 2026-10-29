@@ -79,6 +79,59 @@ class TestSpecificsDetection(unittest.TestCase):
         self.assertEqual(total, 2)
         self.assertEqual(bad, 1)
 
+    def test_empty_basis_makes_metric_a_tautology(self):
+        """恒等式陷阱: basis 不含数字时,凡出现数字必判"无据",bad 恒等于 total。
+
+        这正是通用大模型组(A)的情形 —— 它不做检索,basis 只有 SYSTEM_GENERIC,
+        不含任何数字。此时 100% 是口径的必然结果而非测量结论,不得当作
+        "通用大模型编造了全部数据"来引用。
+        """
+        basis = ce.SYSTEM_GENERIC
+        self.assertFalse(any(ch.isdigit() for ch in basis), "前提: A 组 basis 不含数字")
+        for answer in ("可用 20% 吡虫啉 3000 倍液", "亩用 150 克", "病丛率达 20% 时施药"):
+            total, bad = ce._unsupported_specifics(answer, basis)
+            self.assertGreater(total, 0)
+            self.assertEqual(bad, total, "basis 无数字时 bad 必然等于 total")
+
+
+class TestUnsupportedSpecificsReporting(unittest.TestCase):
+    """无据具体数据率在报告里的呈现:无检索配置必须标 None 而非 100%。"""
+
+    def _report(self):
+        stats = {
+            m: {"n": 2, "accurate": 2, "hallucinated": 0, "cited": 2,
+                "cited_valid": 2, "spec_total": 4, "spec_unsupported": 4,
+                "hit1": 2, "hitk": 2, "retrievable": 2 if c["retrieve"] else 0,
+                "empty": 0, "lat": 4.0}
+            for m, c in ce.CONFIGS.items()
+        }
+        args = mock.Mock(qa_path="qa.jsonl", seed=42, max_tokens=1500,
+                         disable_thinking=False, prompt_variant="auto")
+        with mock.patch.object(ce, "_index_generation", return_value="idx-x"), \
+                mock.patch.object(ce, "_now_iso", return_value="2026-10-29T00:00:00Z"):
+            return ce._build_report(stats, args, "m", "j", "llm", 2)
+
+    def test_no_retrieval_config_reports_none(self):
+        rows = {r["config"]: r for r in self._report()["rows"]}
+        self.assertFalse(ce.CONFIGS["A"]["retrieve"])
+        self.assertIsNone(rows["A"]["unsupported_specifics"],
+                          "A 组不检索,该指标是恒等式,必须为 None 而非 100%")
+
+    def test_retrieval_configs_keep_percentage(self):
+        rows = {r["config"]: r for r in self._report()["rows"]}
+        for m in ("B", "C"):
+            self.assertTrue(ce.CONFIGS[m]["retrieve"])
+            self.assertEqual(rows[m]["unsupported_specifics"], 100.0, m)
+
+    def test_meta_records_na_configs(self):
+        self.assertEqual(self._report()["meta"]["unsupported_specifics_na"], ["A"])
+
+    def test_md_explains_the_dash(self):
+        """渲染出的说明必须解释 A 组为何是 —,否则读者会误读成"未统计"。"""
+        md = "\n".join(ce._render_md(self._report()))
+        self.assertIn("恒等式", md)
+        self.assertIn("通用大模型组标注为 —", md)
+
 
 class TestHitRank(unittest.TestCase):
     def test_top1_hit_returns_one(self):

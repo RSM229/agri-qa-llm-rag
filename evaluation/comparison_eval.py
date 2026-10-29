@@ -560,6 +560,14 @@ def _build_report(stats, args, model, judge_model, judge_mode, sample_n,
     for mode, cfg in CONFIGS.items():
         st = stats[mode]
         n = st["n"]
+        # 无据具体数据率以「模型实际看到的资料文本」为基准。不检索的配置(A)
+        # basis 只有通用 system prompt、不含任何数字,于是凡回答出现数字必然判
+        # "无据" —— 这是恒等式(bad≡total)而非测量结果,报 100% 会把口径缺陷
+        # 包装成结论。故对无检索配置一律标 None(渲染为 —),并记入 meta。
+        if cfg["retrieve"]:
+            spec = _pct(st["spec_unsupported"], st["spec_total"])
+        else:
+            spec = None
         rows.append({
             "config": mode,
             "label": cfg["label"],
@@ -571,7 +579,7 @@ def _build_report(stats, args, model, judge_model, judge_mode, sample_n,
                                      if st["retrievable"] else None),
             "citation_rate": _pct(st["cited"], n),
             "citation_validity": _pct(st["cited_valid"], st["cited"]),
-            "unsupported_specifics": _pct(st["spec_unsupported"], st["spec_total"]),
+            "unsupported_specifics": spec,
             "hallucination_rate": _pct(st["hallucinated"], n),
             "avg_latency_s": round(st["lat"] / n, 2) if n else None,
         })
@@ -595,6 +603,8 @@ def _build_report(stats, args, model, judge_model, judge_mode, sample_n,
             "source_alias_loaded": alias_loaded,
             "index_generation": _index_generation(),
             "generated_at": _now_iso(),
+            # 无检索配置的 basis 不含数字,无据具体数据率是恒等式而非测量,已置 None
+            "unsupported_specifics_na": [m for m, c in CONFIGS.items() if not c["retrieve"]],
         },
         "rows": rows,
     }
@@ -647,7 +657,10 @@ def _render_md(report):
         "- 引用编号有效率 = 带 [n] 引用的回答中,编号全部落在实际资料条数范围内的比例;"
         " 无引用时为 —。",
         "- 无据具体数据率 = 回答中出现的剂量/浓度/比例等「数字+计量单位」,"
-        " 在模型实际看到的资料文本中找不到对应数字的比例;无此类数据时为 —。",
+        " 在模型实际看到的资料文本中找不到对应数字的比例;无此类数据时为 —。"
+        " **通用大模型组标注为 —**:该组不做检索,basis 只有通用 system prompt、"
+        "不含任何数字,凡回答出现数字必然判为无据(恒等式而非测量结果),"
+        "故不报百分比以免把口径缺陷包装成结论。",
         "- 幻觉率与准确性由 LLM 判定,样本量小时波动较大,结论需结合置信区间解读。",
     ]
     if meta["judge_mode"] != "llm":
