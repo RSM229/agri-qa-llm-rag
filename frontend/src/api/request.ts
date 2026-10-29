@@ -14,6 +14,23 @@ export interface HttpClient {
   delete<T = any>(url: string, config?: AxiosRequestConfig): Promise<T>
 }
 
+export function assertSecureTransport() {
+  if (window.location.protocol !== 'https:' &&
+      !['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname)) {
+    throw new Error('请通过 HTTPS 访问后再登录或发送请求')
+  }
+}
+
+export function handleUnauthorized(token: string | null) {
+  const store = useAuthStore()
+  if (!store.invalidateSession(token)) return
+  const version = store.sessionVersion
+  ElMessage.error('登录已过期，请重新登录')
+  setTimeout(() => {
+    if (version === store.sessionVersion) window.location.href = '/login'
+  }, 1500)
+}
+
 // 创建 axios 实例
 const instance: AxiosInstance = axios.create({
   baseURL: '/api',
@@ -26,8 +43,11 @@ const instance: AxiosInstance = axios.create({
 // 请求拦截器 - 添加 token
 instance.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
+    assertSecureTransport()
     const authStore = useAuthStore()
-    if (authStore.token) {
+    const publicAuth = ['/auth/login', '/auth/register', '/auth/wx-login', '/auth/wx-config'].includes(config.url || '')
+    if (publicAuth) delete config.headers.Authorization
+    if (!publicAuth && authStore.token && !config.headers.Authorization) {
       config.headers.Authorization = `Bearer ${authStore.token}`
     }
     return config
@@ -50,12 +70,9 @@ instance.interceptors.response.use(
 
       switch (status) {
         case 401: {
-          const authStore = useAuthStore()
-          authStore.logout()
-          ElMessage.error('登录已过期，请重新登录')
-          setTimeout(() => {
-            window.location.href = '/login'
-          }, 1500)
+          const authorization = error.config?.headers?.Authorization
+          handleUnauthorized(typeof authorization === 'string' && authorization.startsWith('Bearer ')
+            ? authorization.slice(7) : null)
           break
         }
         case 403:

@@ -106,16 +106,19 @@ router.beforeEach(async (to, _from, next) => {
     }
 
     // 验证 token 有效性
+    const version = authStore.sessionVersion
     try {
       const valid = await authStore.fetchUser()
+      if (version !== authStore.sessionVersion) { next(false); return }
       if (!valid) {
-        authStore.logout()
-        next('/login')
+        if (!authStore.isLoggedIn) next('/login')
+        else next(false)
         return
       }
     } catch {
-      authStore.logout()
-      next('/login')
+      if (version !== authStore.sessionVersion) { next(false); return }
+      ElMessage.error('暂时无法验证登录状态，请稍后重试')
+      next(false)
       return
     }
 
