@@ -13,7 +13,7 @@ for _p in (_ROOT, os.path.join(_ROOT, "backend")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from evaluation.common import cer, wer, _edit_distance, hit_rate, overall_accuracy  # noqa: E402
+from evaluation.common import cer, _edit_distance, hit_rate, overall_accuracy  # noqa: E402
 
 
 class TestEditDistance(unittest.TestCase):

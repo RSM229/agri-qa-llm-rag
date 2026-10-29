@@ -19,7 +19,7 @@ import wave
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 
-from evaluation.common import cer, wer, write_report, format_latency  # noqa: E402
+from evaluation.common import cer, write_report, format_latency  # noqa: E402
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CORPUS_DIR = os.path.join(PROJECT_ROOT, "datasets", "speech", "corpora", "hakka_ttasr")

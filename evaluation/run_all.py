@@ -28,8 +28,14 @@ def main():
     ap.add_argument("--skip-image", action="store_true")
     ap.add_argument("--skip-asr", action="store_true")
     ap.add_argument("--qa-sample", type=int, default=200)
-    ap.add_argument("--image-epochs", type=int, default=4)
-    ap.add_argument("--image-max-per-class", type=int, default=400)
+    # 默认 None = 不传该参数,由 image_eval 自己的默认值决定(单一真相源)。
+    # 此前这里硬编码 default=4 而 image_eval 是 3,同一套评测从两个入口跑会
+    # 得到不同数字 —— 而 epochs 恰好是图像准确率的主要变量(实测 3 轮 77.99%、
+    # 未收敛),这类分叉会让"文档数字复现不出来"却查不出原因。
+    ap.add_argument("--image-epochs", type=int, default=None,
+                    help="默认沿用 image_eval 的 --epochs 默认值(避免两入口不一致)")
+    ap.add_argument("--image-max-per-class", type=int, default=None,
+                    help="默认沿用 image_eval 的 --max-per-class 默认值")
     ap.add_argument("--asr-sample", type=int, default=8)
     args = ap.parse_args()
 
@@ -41,9 +47,14 @@ def main():
         run(["evaluation.qa_eval", "--sample", str(args.qa_sample)], proxy)
 
     if not args.skip_image:
-        run(["evaluation.image_eval",
-             "--epochs", str(args.image_epochs),
-             "--max-per-class", str(args.image_max_per_class)], proxy)
+        # 只在用户显式指定时才透传,否则交给 image_eval 自己的默认值
+        # (不可 str(None) 透传,否则子进程 argparse 会因非法整数报错)
+        img_args = ["evaluation.image_eval"]
+        if args.image_epochs is not None:
+            img_args += ["--epochs", str(args.image_epochs)]
+        if args.image_max_per_class is not None:
+            img_args += ["--max-per-class", str(args.image_max_per_class)]
+        run(img_args, proxy)
 
     if not args.skip_asr:
         # ASR 已下载模型/语料,离线运行
