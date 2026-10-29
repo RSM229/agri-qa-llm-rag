@@ -13,8 +13,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, UploadFile
+from PIL import Image
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.database import Base, enable_sqlite_foreign_keys
+from app.models.db_models import CaseRecord, FileMeta, User
 from app.routers.chat import vision_upload
 from app.routers.files import get_file, upload_file
 from app.utils import read_upload_capped, servable_media_type, sniff_image
@@ -28,6 +33,34 @@ HTML_BODY = b"<html><script>alert(document.cookie)</script></html>"
 
 def _upload(data: bytes, filename: str = "file.png") -> UploadFile:
     return UploadFile(file=io.BytesIO(data), filename=filename)
+
+
+def _real_png() -> bytes:
+    """真实可解码 PNG：上传现在除魔数外还过 Pillow 像素校验，假数据会被 422。"""
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "green").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _real_jpeg() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "green").save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def _real_db(tmp_path: str) -> Session:
+    """B5-16 后 get_file/upload_file 会查 CaseRecord、FileMeta 与用户配额，
+    Mock() 不可迭代，这里用真实 SQLite 会话。db_path 应与上传目录分开，
+    否则 sqlite 文件会混进「落盘了哪些文件」的断言。"""
+    db_path = os.path.join(tmp_path, "db")
+    os.makedirs(db_path, exist_ok=True)
+    engine = create_engine("sqlite:///" + os.path.join(db_path, "guard.sqlite"))
+    event.listen(engine, "connect", enable_sqlite_foreign_keys)
+    Base.metadata.create_all(engine)
+    session = Session(engine)
+    session.add(User(id="test", username="test", password_hash="x", role="user"))
+    session.commit()
+    return session
 
 
 class SniffImageTests(unittest.TestCase):
@@ -100,14 +133,27 @@ class UploadRouteTests(unittest.TestCase):
 
     @patch("app.routers.files.StorageService")
     def test_server_decides_extension_from_content(self, storage):
-        # 客户端把 PNG 说成 .html，落盘仍必须是 .png，否则回放就会变成页面
+        # 客户端把 PNG 说成 .html，落盘仍必须是 .png，否则回放就会变成页面。
+        # 上传现在还会过 Pillow 解码与像素校验，因此用真实 PNG 而非裸魔数。
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(settings, "UPLOAD_DIR", tmp):
-                result = asyncio.run(upload_file(file=_upload(PNG_HEADER, "evil.html"),
+                result = asyncio.run(upload_file(file=_upload(_real_png(), "evil.html"),
                                                  session_id="", current_user={"id": "test"},
-                                                 db=Mock()))
+                                                 db=_real_db(tmp)))
+                saved = [f for f in os.listdir(tmp) if f != "db"]
             self.assertTrue(result["filename"].endswith(".png"))
-            self.assertEqual(os.listdir(tmp), [result["filename"]])
+            self.assertEqual(saved, [result["filename"]])
+
+    def test_undecodable_image_is_rejected_by_pixel_validation(self):
+        # 只有魔数、无法解码的伪图片必须在落盘前被拒（B5-17 完整校验）
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(settings, "UPLOAD_DIR", tmp):
+                with self.assertRaises(HTTPException) as error:
+                    asyncio.run(upload_file(file=_upload(PNG_HEADER, "fake.png"),
+                                            session_id="", current_user={"id": "test"},
+                                            db=_real_db(tmp)))
+                self.assertEqual(error.exception.status_code, 422)
+                self.assertEqual([f for f in os.listdir(tmp) if f.endswith(".png")], [])
 
 
 class VisionUploadTests(unittest.TestCase):
@@ -139,15 +185,57 @@ class DownloadRouteTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 400)
 
     def test_image_response_carries_hardening_headers(self):
+        # B5-16 后 get_file 会查 FileMeta 与已发布案例，Mock() 不可迭代，用真实会话
         with tempfile.TemporaryDirectory() as tmp:
             name = "a.jpg"
             with open(os.path.join(tmp, name), "wb") as fh:
-                fh.write(JPEG_HEADER)
+                fh.write(_real_jpeg())
+            db = _real_db(tmp)
+            db.add(FileMeta(id="f1", user_id="test", filename=name, file_type="image/jpeg"))
+            db.commit()
             with patch.object(settings, "UPLOAD_DIR", tmp):
-                response = get_file(name, Mock())
+                response = get_file(name, db, {"id": "test", "role": "user"})
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertIn("sandbox", response.headers["content-security-policy"])
         self.assertEqual(response.media_type, "image/jpeg")
+
+    def test_private_image_requires_owner_or_privileged_role(self):
+        # B5-16：私有图片对匿名与他人一律 404，属主与专家/管理员可读
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "b.jpg"
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(_real_jpeg())
+            db = _real_db(tmp)
+            db.add(FileMeta(id="f2", user_id="test", filename=name, file_type="image/jpeg"))
+            db.commit()
+            with patch.object(settings, "UPLOAD_DIR", tmp):
+                for identity in (None, {"id": "stranger", "role": "user"}):
+                    with self.assertRaises(HTTPException) as error:
+                        get_file(name, db, identity)
+                    self.assertEqual(error.exception.status_code, 404)
+                self.assertEqual(get_file(name, db, {"id": "test"}).status_code, 200)
+                self.assertEqual(get_file(name, db, {"id": "expert", "role": "expert"}).status_code, 200)
+
+    def test_published_case_image_is_anonymously_accessible(self):
+        # B5-8/16：仅被已发布案例引用的图片才允许匿名读取（原始诊断图片不公开）
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "c.jpg"
+            url = f"/api/files/{name}"
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(_real_jpeg())
+            db = _real_db(tmp)
+            db.add(FileMeta(id="f3", user_id="test", filename=name, file_type="image/jpeg"))
+            db.add(CaseRecord(id="case1", images=[url], status="published",
+                              question="公开问题", expert_diagnosis="结论"))
+            db.commit()
+            with patch.object(settings, "UPLOAD_DIR", tmp):
+                self.assertEqual(get_file(name, db, None).status_code, 200)
+            db.query(CaseRecord).update({"status": "draft"})
+            db.commit()
+            with patch.object(settings, "UPLOAD_DIR", tmp):
+                with self.assertRaises(HTTPException) as error:
+                    get_file(name, db, None)
+                self.assertEqual(error.exception.status_code, 404)
 
 
 if __name__ == "__main__":
