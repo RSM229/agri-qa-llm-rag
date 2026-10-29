@@ -13,10 +13,18 @@ def hit_rate(hits: int, total: int) -> float:
 
 
 def cer(reference: str, hypothesis: str) -> float:
-    """字符错误率(基于编辑距离的简化实现,不影响中文按字符)"""
-    r, h = reference.strip(), hypothesis.strip()
+    """字符错误率(标准 Levenshtein 编辑距离 / 参考长度)。
+
+    ⚠️ 空参考文本时 CER 在数学上未定义(分母为 0)。旧实现返回 0.0,等于
+    "没有标准答案也算全对"——一个坏默认值会静默把缺陷伪装成满分。现改为
+    抛 ValueError,迫使调用方显式过滤空参考(asr_eval.iter_corpus 已 `if txt:`
+    跳过空转写)。归一化(标点/大小写/小数点)一律不做:CER 是字符级严格比对,
+    "2.5%"→"25%" 必须算作错误(红线:小数点不可当标点删)。
+    """
+    r = (reference or "").strip()
+    h = (hypothesis or "").strip()
     if not r:
-        return 0.0
+        raise ValueError("CER 参考文本为空,指标未定义;调用方须先过滤空参考")
     d = _edit_distance(r, h)
     return round(d / len(r), 4)
 
