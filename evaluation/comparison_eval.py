@@ -149,9 +149,11 @@ from app.config import settings  # noqa: E402
 # 来源同一性判定：处理 raw/X.md ↔ wiki/sources/X_<hash>_摘要.md 同源匹配
 # try 两路：从 backend/ 跑时只有 evaluation/ 在 sys.path[0]；从项目根跑时 evaluation 是包
 try:
-    from evaluation.source_match import match_any as _source_match, load_source_alias  # noqa: E402
+    from evaluation.source_match import (  # noqa: E402
+        match_any as _source_match, load_source_alias, report_alias_health)
 except ImportError:
-    from source_match import match_any as _source_match, load_source_alias  # noqa: E402
+    from source_match import (  # noqa: E402
+        match_any as _source_match, load_source_alias, report_alias_health)
 
 
 class LLMRequestError(RuntimeError):
@@ -442,6 +444,7 @@ def evaluate(args, base_url, api_key, model):
         load_source_alias(wiki_sources)
         alias_loaded = True
         print(f"[cmp] 来源别名表已加载: {wiki_sources}")
+        report_alias_health("[cmp]")
     else:
         alias_loaded = False
         print(f"[cmp] 警告: 别名表目录不存在({wiki_sources}),同源命中会系统性低估")

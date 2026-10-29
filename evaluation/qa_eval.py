@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 
 from evaluation.common import hit_rate, format_latency, Timer  # noqa: E402
-from evaluation.source_match import hit_at, load_source_alias  # noqa: E402
+from evaluation.source_match import hit_at, load_source_alias, report_alias_health  # noqa: E402
 
 # 防止项目根目录的 datasets/ 数据目录遮蔽 HuggingFace datasets 包(命名空间包碰撞)。
 # 必须在 evaluation 模块导入完成后、导致 sentence-transformers 导入前执行。
@@ -52,6 +52,7 @@ def evaluate_retrieval(qa_rows, sample: int = 200, top_k_list=(1, 3, 5), persist
     wiki_sources = os.path.join(os.path.dirname(__file__), "..", "agri-wiki", "wiki", "sources")
     alias = load_source_alias(os.path.abspath(wiki_sources))
     print(f"[qa] 摘要页->原文别名: {len(alias)} 条")
+    report_alias_health("[qa]")
 
     if sample and len(qa_rows) > sample:
         random.seed(42)

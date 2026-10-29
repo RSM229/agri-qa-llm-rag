@@ -31,9 +31,9 @@ except Exception:
 from app.config import settings  # noqa: E402
 
 try:
-    from evaluation.source_match import match_any, load_source_alias  # noqa: E402
+    from evaluation.source_match import match_any, load_source_alias, report_alias_health  # noqa: E402
 except ImportError:
-    from source_match import match_any, load_source_alias  # noqa: E402
+    from source_match import match_any, load_source_alias, report_alias_health  # noqa: E402
 
 
 def _hit_at_k(src, candidates, k):
@@ -54,6 +54,7 @@ def main():
     if os.path.isdir(wiki_sources):
         load_source_alias(wiki_sources)
         print(f"[retrieval] 来源别名表已加载: {wiki_sources}")
+        report_alias_health("[retrieval]")
 
     from app.services.rag.retriever import retrieve, retrieve_with_rerank
 

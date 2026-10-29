@@ -32,7 +32,7 @@ os.chdir(BACKEND)
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from evaluation.source_match import load_source_alias, source_key  # noqa: E402
+from evaluation.source_match import load_source_alias, report_alias_health, source_key  # noqa: E402
 
 # 项目根的 datasets/ 会遮蔽 HuggingFace 的 datasets 命名空间包，
 # 从而让 sentence-transformers 导入失败（build_and_eval.py 同样处理）。
@@ -132,6 +132,7 @@ def main():
     wiki_sources = BASE / "agri-wiki" / "wiki" / "sources"
     alias = load_source_alias(str(wiki_sources))
     print(f"[nat] 来源别名表 = {len(alias)} 条")
+    report_alias_health("[nat]")
     print(f"[nat] answer@k 基准 = {args.answer_scope}"
           f"{'(整页口径,已知会高估)' if args.answer_scope == 'page' else '(模型实际所见)'}")
     print(f"[nat] 生产配置: RAG_TOP_K={settings.RAG_TOP_K} RAG_INITIAL_K={settings.RAG_INITIAL_K} "
