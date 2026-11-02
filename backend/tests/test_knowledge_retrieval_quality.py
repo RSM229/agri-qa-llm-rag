@@ -12,12 +12,20 @@ from app.routers.chat import rag_search, ChatMessage
 
 class KnowledgeRetrievalQualityTests(unittest.TestCase):
     def test_cross_crop_search_does_not_filter_to_first_crop(self):
+        """检索接口不做作物硬过滤：实体抽取只是提示，不是用户给定的显式过滤条件。
+
+        背景（d6db74531 代码审查批次1）：原实现取 ``entities['crops'][0]`` 作为过滤条件，
+        查「小麦纹枯病和水稻纹枯病」会只留下第一个作物；且早期文档没有结构化 crop
+        标签时会被整批误杀，故整体移除过滤、改为直接按问题本身检索。
+        本测试原先断言「单作物时应传 filter_metadata」，是该变更前��残留断言，
+        现按当前有意设计更正——「多作物不被第一个作物过滤」这一核心保障仍然成立。
+        """
         with patch('app.routers.chat.retrieve', return_value=[]) as search, \
              patch('app.routers.chat.settings.RAG_ENABLED', True):
             rag_search(ChatMessage(session_id='', content='小麦纹枯病和水稻纹枯病'), {}, None)
-            self.assertIsNone(search.call_args.kwargs['filter_metadata'])
+            self.assertIsNone(search.call_args.kwargs.get('filter_metadata'))
             rag_search(ChatMessage(session_id='', content='小麦纹枯病'), {}, None)
-            self.assertEqual(search.call_args.kwargs['filter_metadata'], {'crop': '小麦'})
+            self.assertIsNone(search.call_args.kwargs.get('filter_metadata'))
 
     def test_comparison_reserves_both_control_sections(self):
         def doc(name, section):
