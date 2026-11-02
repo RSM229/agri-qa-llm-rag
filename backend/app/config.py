@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     MYSQL_HOST: str = "127.0.0.1"
     MYSQL_PORT: int = 3306
     MYSQL_USER: str = "ai_user"
+    MYSQL_ALLOW_ROOT: bool = False
     MYSQL_PASSWORD: str = ""
     MYSQL_DATABASE: str = "ai_assistant"
     # 启动时等待 MySQL 就绪的重试次数与间隔。
@@ -37,6 +38,9 @@ class Settings(BaseSettings):
 
     # 本地大模型服务（Ollama）。容器内需用 host.docker.internal 指向宿主机。
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    OLLAMA_VISION_MODEL: str = ""  # Optional installed vision-capable local model; never downloaded automatically.
+    AGRI_WEATHER_ENABLED: bool = False  # Explicit per-request coordinates; no background location sharing.
+    AGRI_WEB_SEARCH_KEY: str = ""  # Optional Brave Search key; never exposed to clients.
     OLLAMA_DEFAULT_MODEL: str = "qwen2.5:latest"   # 7B，约 7.8 tok/s（纯 CPU）
     OLLAMA_LARGE_MODEL: str = "qwen2.5:14b"        # 14B，约 3.9 tok/s（纯 CPU）
     OLLAMA_KEEP_ALIVE: str = "30m"                 # 常驻显存/内存，避免每次冷加载
@@ -186,7 +190,7 @@ class Settings(BaseSettings):
             raise ValueError("SECRET_KEY 必须设置为至少 32 字符的独立随机密钥")
         if self.USE_MYSQL and (not self.MYSQL_PASSWORD.strip() or self.MYSQL_PASSWORD.lower() in {"root123", "password", "changeme", "your_password"}):
             raise ValueError("MYSQL_PASSWORD 必须显式配置，禁止默认弱口令")
-        if self.USE_MYSQL and self.MYSQL_USER.lower() == "root":
+        if self.USE_MYSQL and self.MYSQL_USER.lower() == "root" and not self.MYSQL_ALLOW_ROOT:
             raise ValueError("应用必须使用独立 MySQL 业务账号")
         return self
 

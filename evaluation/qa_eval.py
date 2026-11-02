@@ -99,45 +99,35 @@ def evaluate_retrieval(qa_rows, sample: int = 200, top_k_list=(1, 3, 5), persist
 
 
 def evaluate_llm(qa_rows, sample: int = 30) -> dict:
-    """可选:调用 DeepSeek 作答,用关键词/长度启发式判定是否合格。"""
-    import json
+    """关键词覆盖率不是语义准确率；所有请求失败均保留在分母中。"""
     from app.config import settings
-    if not settings.DEEPSEEK_API_KEY:
-        print("[qa] 未配置 DEEPSEEK_API_KEY,跳过 LLM 回答评测")
-        return {"module": "qa_llm", "skipped_no_api": True}
-
-    from app.services.ai.deepseek import call_deepseek
-    from app.services.rag.retriever import retrieve
-    from app.services.rag.prompt import build_rag_system_prompt
-
-    random.seed(42)
-    rows = random.sample(qa_rows, min(sample, len(qa_rows)))
-    passed = 0
-    total = 0
-    lat_sum = 0.0
+    from evaluation.qa_generation_eval import (
+        _default_endpoint, build_request_messages, chat_completion, keyword_judge)
+    base_url, api_key, model = _default_endpoint(settings)
+    if not base_url:
+        raise ValueError("未配置可用的生成模型")
+    rows = random.Random(42).sample(qa_rows, min(sample, len(qa_rows)))
+    passed, errors, lat_sum = 0, 0, 0.0
+    results = []
     for row in rows:
-        q = row.get("question", "")
-        gt = row.get("answer", "")
-        docs = retrieve(q, top_k=4)
-        prompt = build_rag_system_prompt(docs)
+        started = Timer()
+        result = {"question": row.get("question", ""), "passed": False}
         try:
-            t = Timer()
-            resp = call_deepseek([{"role": "user", "content": q}], system_prompt=prompt)
-            lat_sum += t.elapsed()
-        except Exception as e:
-            print(f"  LLM error for '{q[:30]}': {e}")
-            continue
-        total += 1
-        # 启发式:回答非空且与参考答案有实质重合(长度 > 30 视为有内容)
-        if resp and len(resp.strip()) >= 20:
-            passed += 1
-
-    return {
-        "module": "qa_llm",
-        "samples": total,
-        "answer_accuracy": round(passed / total * 100, 2) if total else 0,
-        "avg_llm_latency_s": round(lat_sum / total, 2) if total else 0,
-    }
+            messages = build_request_messages(result["question"], True, 4)
+            answer = chat_completion(base_url, api_key, model, messages)
+            result.update(answer=answer, passed=keyword_judge(row.get("answer", ""), answer))
+            passed += int(result["passed"])
+        except Exception as exc:
+            errors += 1
+            result["error"] = str(exc)
+        lat_sum += started.elapsed()
+        results.append(result)
+    total = len(rows)
+    return {"module": "qa_llm", "metric": "keyword_coverage", "samples": total,
+            "errors": errors, "answer_accuracy": None, "pass": None,
+            "keyword_coverage": round(passed / total * 100, 2) if total else 0,
+            "avg_llm_latency_s": round(lat_sum / total, 2) if total else None,
+            "examples": results}
 
 
 def main():
@@ -145,7 +135,7 @@ def main():
     ap.add_argument("--qa-path", default=os.path.join(
         os.path.dirname(__file__), "..", "datasets", "text", "qa", "qa_pairs_full.jsonl"))
     ap.add_argument("--sample", type=int, default=200)
-    ap.add_argument("--llm-sample", type=int, default=0, help=">0 则调用 LLM 评准确率")
+    ap.add_argument("--llm-sample", type=int, default=0, help=">0 则评估关键词覆盖率（不作为语义准确率）")
     ap.add_argument("--report-dir", default=os.path.join(os.path.dirname(__file__), "reports"))
     args = ap.parse_args()
 
@@ -164,7 +154,7 @@ def main():
         if llm.get("skipped_no_api"):
             print("\n  (无 API,跳过 LLM 评测)\n")
         else:
-            print(f"\n=== LLM 回答准确率 ===\n  {llm['answer_accuracy']}% "
+            print(f"\n=== LLM 关键词覆盖率（非准确率） ===\n  {llm['keyword_coverage']}% "
                   f"(平均延迟 {llm['avg_llm_latency_s']}s)")
 
     from evaluation.common import write_report

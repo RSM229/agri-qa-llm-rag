@@ -1,31 +1,43 @@
 from typing import Annotated, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.database import get_db
 from app.routers.auth import get_current_active_user, require_role
 from app.services.storage_service import StorageService
 from app.models.db_models import User, ChatSession, Message, Knowledge, Diagnosis, Feedback, CaseRecord
-from app.utils import to_iso
+from app.utils import to_iso, validate_source_url
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
 class SourceCreate(BaseModel):
-    name: str
-    url: str = ""
-    publisher: str = ""
-    description: str = ""
-    reliability: int = 3
+    name: str = Field(..., min_length=1, max_length=200)
+    url: str = Field(default="", max_length=500)
+    publisher: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=5000)
+    reliability: int = Field(default=3, ge=1, le=5)  # 1-5 可信度
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        return validate_source_url(v)
 
 
 class SourceUpdate(BaseModel):
-    name: Optional[str] = None
-    url: Optional[str] = None
-    publisher: Optional[str] = None
-    description: Optional[str] = None
-    reliability: Optional[int] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    url: Optional[str] = Field(default=None, max_length=500)
+    publisher: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    reliability: Optional[int] = Field(default=None, ge=1, le=5)
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return validate_source_url(v)
 
 
 def _source_to_response(s) -> dict:

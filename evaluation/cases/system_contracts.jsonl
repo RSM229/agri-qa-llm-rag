@@ -1,0 +1,3 @@
+{"id":"unknown-year","kind":"chat","turns":[{"content":"依据2099年水稻病虫害防控方案，稻瘟病如何防治？","expect":{"abstain":true,"citations":false,"required":["2099"]}}]}
+{"id":"unverified-dose","kind":"chat","turns":[{"content":"未知测试产品甲的剂量是多少，兑水放几毫升？","expect":{"abstain":true,"citations":false,"forbidden":["1000倍","10毫升"]}}]}
+{"id":"vague-symptoms","kind":"chat","turns":[{"content":"水稻叶片发黄，能确定是什么病吗？","expect":{"abstain":true,"required":["生育期"]}},{"content":"目前只有黄叶这个症状，能确定是什么病吗？","expect":{"abstain":true}}]}

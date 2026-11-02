@@ -1,4 +1,6 @@
 export interface User {
+  can_use_functions?: boolean
+  login_method?: string
   id: string
   username: string
   email?: string
@@ -21,6 +23,7 @@ export interface Session {
 }
 
 export interface Message {
+  sequence?: number | null
   id: string
   session_id: string
   role: 'user' | 'assistant' | 'system'
@@ -51,6 +54,9 @@ export interface Knowledge {
 }
 
 export interface Diagnosis {
+  version: number
+  conditions?: string
+  medications?: string
   id: string
   session_id: string
   user_id: string
@@ -69,6 +75,7 @@ export interface Diagnosis {
   prevention_advice: string
   status: string
   expert_reviewed: boolean
+  expert_notes?: string
   created_at: string
   updated_at: string
 }
@@ -109,6 +116,7 @@ export interface Feedback {
 
 export interface CaseRecord {
   id: string
+  source_diagnosis_id?: string | null
   question: string
   crop: string
   symptoms: string[]

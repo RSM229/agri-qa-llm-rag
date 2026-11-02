@@ -96,6 +96,7 @@ const navItems = [
   { path: '/history', label: '历史记录', icon: Clock },
   { path: '/favorites', label: '我的收藏', icon: CollectionTag },
   { path: '/feedback', label: '我的反馈', icon: Checked },
+  { path: '/learning', label: '持续改进', icon: Reading },
 ]
 
 const isActive = (path: string) => {

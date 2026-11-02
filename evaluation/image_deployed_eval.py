@@ -22,11 +22,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, Counter
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
@@ -37,6 +39,11 @@ for _p in (_BACKEND, _ROOT, os.path.join(_BACKEND, "scripts")):
 
 from evaluation.common import format_latency, write_report  # noqa: E402
 from evaluation.repro import REPRO_DOC, environment_fingerprint, setup_determinism  # noqa: E402
+
+
+def file_sha256(path):
+    with open(path, 'rb') as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
 def build_per_class(covered, cls_total, cls_correct):
@@ -85,6 +92,32 @@ def coverage(model_labels, evaluable_labels):
     return covered, uncovered
 
 
+def export_diagnostics(predictions, directory):
+    """Export held-out errors for review, never as additional training data."""
+    os.makedirs(directory, exist_ok=True)
+    fields = ['image_path', 'true_class', 'predicted_class', 'correct', 'confidence',
+              'true_class_probability', 'top3_classes', 'split', 'usage']
+    paths = {}
+    for name, rows in (('predictions', predictions),
+                       ('errors', [row for row in predictions if not row['correct']])):
+        path = os.path.join(directory, f'image_{name}.csv')
+        with open(path, 'w', encoding='utf-8-sig', newline='') as output:
+            writer = csv.DictWriter(output, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        paths[name] = path
+    confusion = Counter((row['true_class'], row['predicted_class'])
+                        for row in predictions if not row['correct'])
+    path = os.path.join(directory, 'image_confusions.csv')
+    with open(path, 'w', encoding='utf-8-sig', newline='') as output:
+        writer = csv.DictWriter(output, fieldnames=['true_class', 'predicted_class', 'errors'])
+        writer.writeheader()
+        writer.writerows({'true_class': true, 'predicted_class': pred, 'errors': count}
+                         for (true, pred), count in confusion.most_common())
+    paths['confusions'] = path
+    return paths
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -97,6 +130,8 @@ def main():
                     help="1=按位可复现（推理很快，无需为速度放宽）")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--report-dir", default=os.path.join(_HERE, "reports"))
+    ap.add_argument('--export-diagnostics', action='store_true',
+                    help='导出逐图预测、误分图路径及混淆计数；测试图仅供诊断，不回流训练')
     args = ap.parse_args()
 
     try:
@@ -119,6 +154,8 @@ def main():
         return 1
 
     det = setup_determinism(seed=args.seed, num_threads=args.num_threads)
+    model_digest = file_sha256(model_path)
+    labels_digest = file_sha256(labels_path)
     print(f"[deployed] 确定性设置: {json.dumps(det, ensure_ascii=False)}")
     print(f"[deployed] 线上权重: {model_path}")
     print(f"[deployed] 权重大小: {os.path.getsize(model_path)/1024/1024:.2f} MB")
@@ -135,7 +172,9 @@ def main():
     from train_mobilenet import load_ip102_mapping, load_ip102_split
 
     class_mapping = load_ip102_mapping()
-    samples = load_ip102_split(args.split, class_mapping)
+    # Preserve the historical evaluation convention for this existing checkpoint.
+    # This measures legacy numeric consistency, not verified insect identities.
+    samples = load_ip102_split(args.split, class_mapping, legacy_mapping=True)
     print(f"[deployed] IP102 {args.split} 原始样本: {len(samples)} 张")
 
     # 只保留线上模型认识的类；统计覆盖不到的类
@@ -199,6 +238,7 @@ def main():
     cls_correct, cls_total = defaultdict(int), defaultdict(int)
     lat_sum = 0.0
     n_batches = 0
+    predictions = []
     t0_all = time.perf_counter()
     with torch.no_grad():
         for images, ys in loader:
@@ -208,6 +248,10 @@ def main():
             lat_sum += time.perf_counter() - tb
             n_batches += 1
             _, predicted = outputs.max(1)
+            offset = total
+            if args.export_diagnostics:
+                probabilities = outputs.softmax(dim=1).cpu()
+                top3 = probabilities.topk(min(3, len(labels)), dim=1).indices.tolist()
             for pred, true in zip(predicted.cpu().numpy(), ys.numpy()):
                 total += 1
                 name = labels[true]
@@ -215,6 +259,18 @@ def main():
                 if pred == true:
                     correct += 1
                     cls_correct[name] += 1
+                if args.export_diagnostics:
+                    local_index = total - offset - 1
+                    image_path = kept[total - 1][0]
+                    predictions.append({
+                        'image_path': os.path.relpath(image_path, _ROOT).replace('\\', '/'),
+                        'true_class': name, 'predicted_class': labels[pred],
+                        'correct': bool(pred == true),
+                        'confidence': float(probabilities[local_index, pred]),
+                        'true_class_probability': float(probabilities[local_index, true]),
+                        'top3_classes': json.dumps([labels[index] for index in top3[local_index]], ensure_ascii=False),
+                        'split': args.split, 'usage': 'heldout_review_only_not_training',
+                    })
             if total % 5000 < args.batch_size:
                 print(f"  已评测 {total} 张，当前 micro acc={correct/total*100:.2f}%",
                       flush=True)
@@ -244,10 +300,14 @@ def main():
     counts = sorted((c["samples"] for c in per_class), reverse=True)
     report = {
         "module": "image_deployed",
+        "label_mapping": "legacy_folder_id_as_official_id",
+        "taxonomy_warning": "Historical mapping skips folder 0 and shifts insect names; scores do not establish semantic class accuracy. Retrain with corrected mapping before deployment claims.",
         "script": "evaluation/image_deployed_eval.py",
         "purpose": "评测线上部署权重（此前无任何评测产物，评测对象与部署对象脱节）",
         "model_path": os.path.relpath(model_path, _ROOT),
         "model_size_mb": round(os.path.getsize(model_path) / 1024 / 1024, 2),
+        'model_sha256': model_digest,
+        'labels_sha256': labels_digest,
         "model_mtime": time.strftime("%Y-%m-%d %H:%M",
                                      time.localtime(os.path.getmtime(model_path))),
         "model_classes": len(labels),
@@ -281,6 +341,10 @@ def main():
             "一个新模型（跑完即弃、不保存权重），13 类已核验为线上 117 类的子集；"
             "本脚本评测的是**已部署的那份权重**。两个数字不可互相替代。"),
     }
+    if file_sha256(model_path) != model_digest or file_sha256(labels_path) != labels_digest:
+        raise ValueError('评测期间部署权重或标签发生变化，结果不发布，请重跑')
+    if args.export_diagnostics:
+        report['diagnostic_files'] = export_diagnostics(predictions, args.report_dir)
     out = write_report(report, args.report_dir, "image_deployed_report")
     print(f"\n[deployed] 报告已写入: {out}")
     return 0

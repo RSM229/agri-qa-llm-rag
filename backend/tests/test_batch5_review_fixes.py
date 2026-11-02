@@ -131,12 +131,14 @@ class BatchFiveTests(unittest.TestCase):
         self.assertEqual(self.db.query(Message).count(), 0)
 
     def test_generation_failure_is_not_completed(self):
-        with patch.object(chat, '_rag_retrieve', return_value=(None, [], [])), patch.object(
-                chat, 'assess_diagnosis', return_value={'sufficient': True, 'confidence': 0}), patch.object(
-                chat, 'generate_diagnosis', return_value=None):
-            result = self.start()
-        self.assertEqual(result['status'], 'failed')
-        self.assertEqual(result['confidence'], 0)
+        for output in (None, '   '):
+            with self.subTest(output=output), patch.object(chat, '_rag_retrieve', return_value=(None, [], [])), patch.object(
+                    chat, 'assess_diagnosis', return_value={'sufficient': True, 'confidence': 0}), patch.object(
+                    chat, 'generate_diagnosis', return_value=output):
+                result = self.start()
+            self.assertEqual(result['status'], 'failed')
+            self.assertEqual(result['confidence'], 0)
+            self.assertTrue(result['final_diagnosis'].strip())
 
     def test_stale_review_is_rejected_and_history_and_notification_are_atomic(self):
         diagnosis_id = self.diagnosis()
@@ -225,20 +227,22 @@ class BatchFiveTests(unittest.TestCase):
                 if value:
                     image_worker._slots.release()
 
-    def test_image_description_receives_retrieved_evidence(self):
-        from types import SimpleNamespace
-        def answer(messages, system_prompt):
-            self.assertIn('evidence marker', system_prompt)
-            return 'supported answer'
+    def test_unverified_image_does_not_turn_high_score_into_treatment(self):
         with patch.object(chat, 'cloud_allowed', return_value=False), patch(
                 'app.services.ai.image_diagnosis.diagnose_image_integrated', return_value={
-                    'success': True, 'crop': '水稻', 'disease': '病害', 'confidence': .5}), patch(
-                'app.services.ai.image_diagnosis.summarize_integrated', return_value='summary'), patch.object(
-                chat, '_rag_retrieve', return_value=('evidence marker', [], [])), patch.object(
-                chat, 'get_provider', return_value=SimpleNamespace(chat=answer)):
+                    'success': True, 'crop': '水稻', 'disease': '病害', 'confidence': .99}), patch.object(
+                chat, 'check_image_quality', return_value={'passed': True}), patch.object(
+                chat, '_rag_retrieve') as retrieve, patch.object(chat, 'get_provider') as provider:
             response = chat.vision_analysis(chat.VisionRequest(session_id=self.session_id,
                 image_base64=base64.b64encode(self.png).decode()), {'id': self.owner_id}, self.db)
-        self.assertIn('supported answer', response['content'])
+        retrieve.assert_not_called()
+        provider.assert_not_called()
+        self.assertIn('请补充植物或作物名称', response['content'])
+        self.assertEqual(response['image_analysis']['recognition_status'], 'needs_confirmation')
+        self.assertNotIn('disease', response['image_analysis'])
+        self.assertEqual(response['image_analysis']['candidate_confidence'], .99)
+        self.assertEqual(response['confidence'], 0)
+        self.assertEqual(response['citations'], [])
 
     def test_upload_frequency_budget_survives_file_deletion(self):
         with patch.object(files.settings, 'UPLOAD_DIR', self.temp.name), patch.object(files.settings, 'UPLOAD_MAX_PER_MINUTE', 1):
@@ -261,3 +265,113 @@ class BatchFiveTests(unittest.TestCase):
             upgrade()
         columns = {column['name'] for column in inspect(self.engine).get_columns('diagnosis')}
         self.assertTrue({'conditions', 'medications', 'questions', 'round', 'version'}.issubset(columns))
+
+    def test_simultaneous_reviews_accept_only_one_version(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        diagnosis_id = self.diagnosis()
+        reviewer = {'id': self.expert_id}
+        barrier = threading.Barrier(2)
+        self.db.rollback()
+        def review():
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                try:
+                    expert.review_diagnosis(diagnosis_id, expert.ReviewRequest(
+                        expected_version=1, final_diagnosis='concurrent review'), reviewer, db)
+                    return 200
+                except HTTPException as exc:
+                    return exc.status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: review(), range(2)))
+        self.assertEqual(sorted(results), [200, 409])
+        self.assertEqual(self.db.query(SystemLog).filter_by(module='expert').count(), 1)
+        self.assertEqual(self.db.query(Message).count(), 1)
+
+    def test_concurrent_uploads_cannot_exceed_quota(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        barrier = threading.Barrier(2)
+        self.db.rollback()
+        def upload():
+            with Session(self.engine) as db:
+                barrier.wait(timeout=5)
+                try:
+                    asyncio.run(files.upload_file(UploadFile(file=io.BytesIO(self.png), filename='image.png'),
+                        '', {'id': self.owner_id}, db))
+                    return 200
+                except HTTPException as exc:
+                    return exc.status_code
+        with patch.object(files.settings, 'UPLOAD_DIR', self.temp.name), patch.object(files.settings, 'UPLOAD_MAX_FILES_PER_USER', 1):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: upload(), range(2)))
+        self.assertEqual(sorted(results), [200, 429])
+        self.assertEqual(self.db.query(FileMeta).count(), 1)
+        self.assertEqual(len(list(Path(self.temp.name).glob('*.png'))), 1)
+
+    def test_cookie_media_access_is_scoped_and_revoked_with_account_version(self):
+        import httpx
+        from datetime import timedelta
+        from fastapi import FastAPI
+        from app import main
+        from app.database import get_db
+        from app.models.db_models import User
+        from app.routers import auth
+        with patch.object(files.settings, 'UPLOAD_DIR', self.temp.name):
+            upload = self.upload()
+            token = auth.user_access_token(self.db.get(User, self.owner_id), timedelta(minutes=10))
+            other = self.storage.create_user('unrelated', 'unused')
+            other_token = auth.user_access_token(other, timedelta(minutes=10))
+            app = FastAPI()
+            app.include_router(files.router)
+            app.middleware('http')(main.media_cookie)
+            def database():
+                with Session(self.engine) as db:
+                    yield db
+            app.dependency_overrides[get_db] = database
+            async def requests():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://test') as client:
+                    self.assertEqual((await client.get(upload['url'])).status_code, 404)
+                    response = await client.get(upload['url'], headers={'Authorization': 'Bearer ' + token})
+                    self.assertEqual(response.status_code, 200)
+                    cookie = response.headers['set-cookie'].lower()
+                    for attribute in ('httponly', 'secure', 'samesite=strict', 'path=/api/files'):
+                        self.assertIn(attribute, cookie)
+                    self.assertEqual((await client.get(upload['url'])).status_code, 200)
+                    self.assertEqual((await client.get(upload['url'], headers={'Authorization': 'Bearer ' + other_token})).status_code, 404)
+                    with Session(self.engine) as db:
+                        db.query(User).filter_by(id=self.owner_id).update({User.auth_version: User.auth_version + 1})
+                        db.commit()
+                    self.assertEqual((await client.get(upload['url'])).status_code, 404)
+            self.db.rollback()
+            asyncio.run(requests())
+
+    def test_successful_worker_returns_result_and_exits(self):
+        result = bounded_image_inference(dict)(success=True, marker='completed')
+        self.assertEqual(result, {'success': True, 'marker': 'completed'})
+        self.assertFalse(any(p.name == 'agri-image-worker' for p in multiprocessing.active_children()))
+
+    def test_one_image_failure_does_not_skip_remaining_images(self):
+        image = base64.b64encode(self.png).decode()
+        with patch.object(chat, '_rag_retrieve', return_value=(None, [], [])), patch.object(
+                chat, 'assess_diagnosis', return_value={'sufficient': False, 'questions': ['追问']}), patch(
+                'app.services.ai.local_image.classify_image', side_effect=[RuntimeError('injected'),
+                    {'success': True, 'disease': 'second image'}]):
+            result = self.start(images=[image, image])
+        self.assertIn('图片1', result['image_analysis']['summary'])
+        self.assertIn('图片2', result['image_analysis']['summary'])
+        self.assertIn('unverified', result['image_analysis']['summary'])
+        self.assertNotIn('second image', result['image_analysis']['summary'])
+
+    def test_review_notification_failure_rolls_back_review_case_and_history(self):
+        diagnosis_id = self.diagnosis()
+        with patch.object(StorageService, 'add_message', side_effect=RuntimeError('injected')):
+            with self.assertRaises(RuntimeError):
+                self.review(diagnosis_id, 1, create_case=True, publication_confirmed=True, public_question='公开问题')
+        self.db.rollback()
+        diagnosis = self.db.get(Diagnosis, diagnosis_id)
+        self.assertEqual(diagnosis.version, 1)
+        self.assertEqual(diagnosis.final_diagnosis, 'AI original')
+        self.assertFalse(diagnosis.expert_reviewed)
+        self.assertEqual(self.db.query(CaseRecord).count(), 0)
+        self.assertEqual(self.db.query(SystemLog).filter_by(module='expert').count(), 0)

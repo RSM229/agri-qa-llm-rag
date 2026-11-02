@@ -1,0 +1,61 @@
+﻿task_id,dialect,speaker,track,prompt,expect,ref_hint,hint_s,audio_file,dialect_text,note,status
+yue_s1_B001,yue,yue_spk1,B_ASK,"情景:水稻地里,叶子上有褐色斑点,慢慢扩大。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B001.m4a,,,todo
+yue_s1_B002,yue,yue_spk1,B_ASK,"情景:荔枝地里,新叶卷曲、上面有虫。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk1/yue_s1_B002.m4a,,,todo
+yue_s1_B003,yue,yue_spk1,B_ASK,"情景:菜心地里,叶片发黄、卷起来。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk1/yue_s1_B003.m4a,,,todo
+yue_s1_B004,yue,yue_spk1,B_ASK,"情景:玉米地里,叶背密密麻麻的小虫。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk1/yue_s1_B004.m4a,,,todo
+yue_s1_A005,yue,yue_spk1,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:阿维菌素",阿维菌素,阿维菌素,3~6,recordings/yue/yue_spk1/yue_s1_A005.m4a,,,todo
+yue_s1_B006,yue,yue_spk1,B_ASK,"情景:小麦地里,根部发黑。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B006.m4a,,,todo
+yue_s1_B007,yue,yue_spk1,B_ASK,"情景:茶叶地里,新叶发黄、有斑点。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk1/yue_s1_B007.m4a,,,todo
+yue_s1_B008,yue,yue_spk1,B_ASK,"情景:柑橘地里,果实表面长了一层霉。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk1/yue_s1_B008.m4a,,,todo
+yue_s1_B009,yue,yue_spk1,B_ASK,"情景:茶叶地里,成片落叶。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk1/yue_s1_B009.m4a,,,todo
+yue_s1_A010,yue,yue_spk1,A_TERM,用方言指着一片叶子问:这个是不是白背飞虱?,白背飞虱,白背飞虱,3~6,recordings/yue/yue_spk1/yue_s1_A010.m4a,,,todo
+yue_s1_C011,yue,yue_spk1,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:用25%多菌灵400倍液防治苗病",,用25%多菌灵400倍液防治苗病,6~12,recordings/yue/yue_spk1/yue_s1_C011.m4a,,,todo
+yue_s1_B012,yue,yue_spk1,B_ASK,"情景:柑橘地里,果实表面长了一层霉。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B012.m4a,,,todo
+yue_s1_A013,yue,yue_spk1,A_TERM,用方言跟邻田的人提一下这个词:氯虫苯甲酰胺,氯虫苯甲酰胺,氯虫苯甲酰胺,3~6,recordings/yue/yue_spk1/yue_s1_A013.m4a,,,todo
+yue_s1_C014,yue,yue_spk1,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:基肥每亩施用纯氮5—6公斤",,基肥每亩施用纯氮5—6公斤,6~12,recordings/yue/yue_spk1/yue_s1_C014.m4a,,,todo
+yue_s1_B015,yue,yue_spk1,B_ASK,"情景:茶叶地里,叶背有小虫。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk1/yue_s1_B015.m4a,,,todo
+yue_s1_A016,yue,yue_spk1,A_TERM,"用方言问农技员:现在讲植物检疫,具体要怎么做?",植物检疫,植物检疫,3~6,recordings/yue/yue_spk1/yue_s1_A016.m4a,,,todo
+yue_s1_B017,yue,yue_spk1,B_ASK,"情景:茶叶地里,成片落叶。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B017.m4a,,,todo
+yue_s1_B018,yue,yue_spk1,B_ASK,"情景:菜心地里,菜心烂了、有臭味。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B018.m4a,,,todo
+yue_s1_A019,yue,yue_spk1,A_TERM,用方言指着一片叶子问:这个是不是小菜蛾?,小菜蛾,小菜蛾,3~6,recordings/yue/yue_spk1/yue_s1_A019.m4a,,,todo
+yue_s1_B020,yue,yue_spk1,B_ASK,"情景:马铃薯地里,薯块发黑腐烂。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk1/yue_s1_B020.m4a,,,todo
+yue_s2_B001,yue,yue_spk2,B_ASK,"情景:荔枝地里,新叶卷曲、上面有虫。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk2/yue_s2_B001.m4a,,,todo
+yue_s2_C002,yue,yue_spk2,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:每亩施用乙烯利100毫升",,每亩施用乙烯利100毫升,6~12,recordings/yue/yue_spk2/yue_s2_C002.m4a,,,todo
+yue_s2_B003,yue,yue_spk2,B_ASK,"情景:水稻地里,穗子发黑、灌浆不实。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk2/yue_s2_B003.m4a,,,todo
+yue_s2_B004,yue,yue_spk2,B_ASK,"情景:花生地里,荚果烂在地里。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk2/yue_s2_B004.m4a,,,todo
+yue_s2_A005,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:纹枯病",纹枯病,纹枯病,3~6,recordings/yue/yue_spk2/yue_s2_A005.m4a,,,todo
+yue_s2_B006,yue,yue_spk2,B_ASK,"情景:花生地里,叶片上有褐色斑点。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk2/yue_s2_B006.m4a,,,todo
+yue_s2_B007,yue,yue_spk2,B_ASK,"情景:花生地里,根发黑、拔起来有臭味。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk2/yue_s2_B007.m4a,,,todo
+yue_s2_A008,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:杀虫剂",杀虫剂,杀虫剂,3~6,recordings/yue/yue_spk2/yue_s2_A008.m4a,,,todo
+yue_s2_C009,yue,yue_spk2,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:7月下旬亩用缩节胺2.5～3克",,7月下旬亩用缩节胺2.5～3克,6~12,recordings/yue/yue_spk2/yue_s2_C009.m4a,,,todo
+yue_s2_C010,yue,yue_spk2,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:打顶后7～10天亩用缩节胺3～4.5克封顶",,打顶后7～10天亩用缩节胺3～4.5克封顶,6~12,recordings/yue/yue_spk2/yue_s2_C010.m4a,,,todo
+yue_s2_A011,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:草地贪夜蛾",草地贪夜蛾,草地贪夜蛾,3~6,recordings/yue/yue_spk2/yue_s2_A011.m4a,,,todo
+yue_s2_B012,yue,yue_spk2,B_ASK,"情景:柑橘地里,叶片发黄、卷起来。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk2/yue_s2_B012.m4a,,,todo
+yue_s2_C013,yue,yue_spk2,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:一般亩秧田施4—5公斤尿素",,一般亩秧田施4—5公斤尿素,6~12,recordings/yue/yue_spk2/yue_s2_C013.m4a,,,todo
+yue_s2_B014,yue,yue_spk2,B_ASK,"情景:柑橘地里,叶片发黄、卷起来。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk2/yue_s2_B014.m4a,,,todo
+yue_s2_A015,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:褐飞虱",褐飞虱,褐飞虱,3~6,recordings/yue/yue_spk2/yue_s2_A015.m4a,,,todo
+yue_s2_A016,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:除草剂",除草剂,除草剂,3~6,recordings/yue/yue_spk2/yue_s2_A016.m4a,,,todo
+yue_s2_A017,yue,yue_spk2,A_TERM,"用方言问农技员:现在讲杀菌剂,具体要怎么做?",杀菌剂,杀菌剂,3~6,recordings/yue/yue_spk2/yue_s2_A017.m4a,,,todo
+yue_s2_A018,yue,yue_spk2,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:呋虫胺",呋虫胺,呋虫胺,3~6,recordings/yue/yue_spk2/yue_s2_A018.m4a,,,todo
+yue_s2_C019,yue,yue_spk2,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:纯氮施用量控制在10—14公斤/亩",,纯氮施用量控制在10—14公斤/亩,6~12,recordings/yue/yue_spk2/yue_s2_C019.m4a,,,todo
+yue_s2_B020,yue,yue_spk2,B_ASK,"情景:玉米地里,叶背密密麻麻的小虫。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk2/yue_s2_B020.m4a,,,todo
+yue_s3_A001,yue,yue_spk3,A_TERM,"请用你的方言念出这个名称,再补一句「这个我们这边叫作……」:白叶枯病",白叶枯病,白叶枯病,3~6,recordings/yue/yue_spk3/yue_s3_A001.m4a,,,todo
+yue_s3_A002,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:绿色防控,绿色防控,绿色防控,3~6,recordings/yue/yue_spk3/yue_s3_A002.m4a,,,todo
+yue_s3_A003,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:有害生物,有害生物,有害生物,3~6,recordings/yue/yue_spk3/yue_s3_A003.m4a,,,todo
+yue_s3_A004,yue,yue_spk3,A_TERM,用方言指着一片叶子问:这个是不是稻飞虱?,稻飞虱,稻飞虱,3~6,recordings/yue/yue_spk3/yue_s3_A004.m4a,,,todo
+yue_s3_B005,yue,yue_spk3,B_ASK,"情景:水稻地里,穗子发黑、灌浆不实。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk3/yue_s3_B005.m4a,,,todo
+yue_s3_B006,yue,yue_spk3,B_ASK,"情景:荔枝地里,树干有虫孔和木屑。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk3/yue_s3_B006.m4a,,,todo
+yue_s3_A007,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:稻纵卷叶螟,稻纵卷叶螟,稻纵卷叶螟,3~6,recordings/yue/yue_spk3/yue_s3_A007.m4a,,,todo
+yue_s3_A008,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:抗药性,抗药性,抗药性,3~6,recordings/yue/yue_spk3/yue_s3_A008.m4a,,,todo
+yue_s3_A009,yue,yue_spk3,A_TERM,用方言指着一片叶子问:这个是不是赤霉病?,赤霉病,赤霉病,3~6,recordings/yue/yue_spk3/yue_s3_A009.m4a,,,todo
+yue_s3_B010,yue,yue_spk3,B_ASK,"情景:水稻地里,秧苗成片枯死。用方言打电话问农技员 —— 会不会传到旁边那块地?(问会不会蔓延)",,,8~20,recordings/yue/yue_spk3/yue_s3_B010.m4a,,,todo
+yue_s3_B011,yue,yue_spk3,B_ASK,"情景:菜心地里,叶片发黄、卷起来。用方言打电话问农技员 —— 要不要打药、打什么药?(问怎么办)",,,8~20,recordings/yue/yue_spk3/yue_s3_B011.m4a,,,todo
+yue_s3_A012,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:菜青虫,菜青虫,菜青虫,3~6,recordings/yue/yue_spk3/yue_s3_A012.m4a,,,todo
+yue_s3_A013,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:氟啶虫胺腈,氟啶虫胺腈,氟啶虫胺腈,3~6,recordings/yue/yue_spk3/yue_s3_A013.m4a,,,todo
+yue_s3_A014,yue,yue_spk3,A_TERM,用方言指着一片叶子问:这个是不是小麦条锈病?,小麦条锈病,小麦条锈病,3~6,recordings/yue/yue_spk3/yue_s3_A014.m4a,,,todo
+yue_s3_B015,yue,yue_spk3,B_ASK,"情景:菜心地里,叶背密密麻麻的小虫。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk3/yue_s3_B015.m4a,,,todo
+yue_s3_A016,yue,yue_spk3,A_TERM,"用方言问农技员:现在讲测土配方,具体要怎么做?",测土配方,测土配方,3~6,recordings/yue/yue_spk3/yue_s3_A016.m4a,,,todo
+yue_s3_A017,yue,yue_spk3,A_TERM,用方言跟邻田的人提一下这个词:轮作,轮作,轮作,3~6,recordings/yue/yue_spk3/yue_s3_A017.m4a,,,todo
+yue_s3_B018,yue,yue_spk3,B_ASK,"情景:马铃薯地里,薯块表面有霉。用方言打电话问农技员 —— 这到底是什么病、什么虫?(问是什么)",,,8~20,recordings/yue/yue_spk3/yue_s3_B018.m4a,,,todo
+yue_s3_C019,yue,yue_spk3,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:棉苗6～8叶期亩用缩节胺0.5克兑水喷施",,棉苗6～8叶期亩用缩节胺0.5克兑水喷施,6~12,recordings/yue/yue_spk3/yue_s3_C019.m4a,,,todo
+yue_s3_C020,yue,yue_spk3,C_NUM,"用你的方言把这句话说一遍,数字要念清楚:亩播种量1.0～1.25公斤",,亩播种量1.0～1.25公斤,6~12,recordings/yue/yue_spk3/yue_s3_C020.m4a,,,todo

@@ -1,243 +1,150 @@
-"""系统稳定性测试:验证 API 可用性、并发处理能力和响应时间。
+"""Authenticated stability evaluation, including completed SSE and session cleanup.
 
-用法:
-  python -m evaluation.stability_test [--base-url http://127.0.0.1:8080] [--concurrent 10] [--rounds 50]
-
-目标:
-  - 系统稳定性 >= 95% (请求成功率)
-  - 平均响应时间 <= 3s
+Provide a dedicated test account token with --token or EVAL_TOKEN.
 """
 import argparse
 import json
 import os
 import sys
 import time
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 
 from evaluation.common import write_report, format_latency
 
 
-def api_get(base_url: str, path: str, token: str = "") -> dict:
-    url = f"{base_url}{path}"
-    headers = {}
+def api_request(base_url, path, token='', data=None, method='GET'):
+    headers = {'Content-Type': 'application/json'}
     if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = Request(url, headers=headers)
+        headers['Authorization'] = f'Bearer {token}'
+    request = Request(base_url.rstrip('/') + path,
+                      data=json.dumps(data).encode('utf-8') if data is not None else None,
+                      headers=headers, method=method)
     try:
-        with urlopen(req, timeout=10) as resp:
-            return {"status": resp.status, "ok": True, "time": 0}
-    except (URLError, HTTPError) as e:
-        return {"status": getattr(e, "code", 0), "ok": False, "error": str(e)}
-    except Exception as e:
-        return {"status": 0, "ok": False, "error": str(e)}
+        with urlopen(request, timeout=600 if path == '/api/chat/stream' else 30) as response:
+            body = response.read().decode('utf-8')
+            if path == '/api/chat/stream':
+                done, text = False, ''
+                for line in body.splitlines():
+                    if not line.startswith('data:'):
+                        continue
+                    event = json.loads(line[5:].strip())
+                    if event.get('type') == 'error':
+                        raise ValueError('SSE business error')
+                    if done:
+                        raise ValueError('Unexpected data after completion')
+                    if event.get('type') == 'done':
+                        done = True
+                    elif event.get('type') == 'message':
+                        text += event.get('content', '')
+                if not done or not text.strip():
+                    raise ValueError('SSE response did not complete with content')
+                payload = {'done': True}
+            else:
+                payload = json.loads(body) if body.strip() else {}
+            return {'ok': True, 'status': response.status, 'data': payload}
+    except Exception as exc:
+        return {'ok': False, 'status': getattr(exc, 'code', 0), 'error': str(exc)}
 
 
-def api_post(base_url: str, path: str, data: dict, token: str = "") -> dict:
-    url = f"{base_url}{path}"
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    body = json.dumps(data).encode("utf-8")
-    req = Request(url, data=body, headers=headers, method="POST")
+def api_get(base_url, path, token=''):
+    return api_request(base_url, path, token)
+
+
+def api_post(base_url, path, data, token=''):
+    return api_request(base_url, path, token, data, 'POST')
+
+
+def measured(name, operation):
+    started = time.perf_counter()
+    result = operation()
+    return {'test': name, 'success': result['ok'],
+            'latency_ms': round((time.perf_counter() - started) * 1000, 1),
+            **({'error': result.get('error', 'request failed')} if not result['ok'] else {})}
+
+
+def test_health(base_url):
+    return measured('health', lambda: api_get(base_url, '/api/health'))
+
+
+def test_sessions_list(base_url, token):
+    return measured('sessions_list', lambda: api_get(base_url, '/api/sessions', token))
+
+
+def test_chat_stream(base_url, token, session_id):
+    return measured('chat_stream', lambda: api_post(base_url, '/api/chat/stream', {
+        'session_id': session_id, 'content': '你好，请简单介绍一下自己'}, token))
+
+
+def run_single_round(base_url, token, session_id=''):
+    results = [test_health(base_url), test_sessions_list(base_url, token)]
+    # Each concurrent worker owns a session, avoiding generation-lease conflicts.
+    created = api_post(base_url, '/api/sessions', {'title': '稳定性评测', 'session_type': 'chat'}, token)
+    owned_id = created.get('data', {}).get('id') if created['ok'] else None
+    if not owned_id:
+        results.append({'test': 'chat_stream', 'success': False, 'latency_ms': 0,
+                        'error': created.get('error', 'Session creation failed')})
+        return results
     try:
-        with urlopen(req, timeout=30) as resp:
-            return {"status": resp.status, "ok": True}
-    except (URLError, HTTPError) as e:
-        return {"status": getattr(e, "code", 0), "ok": False, "error": str(e)}
-    except Exception as e:
-        return {"status": 0, "ok": False, "error": str(e)}
-
-
-def test_health(base_url: str) -> dict:
-    t0 = time.perf_counter()
-    result = api_get(base_url, "/api/health")
-    latency = time.perf_counter() - t0
-    return {
-        "test": "health",
-        "success": result["ok"],
-        "latency_ms": round(latency * 1000, 1),
-    }
-
-
-def test_login(base_url: str) -> dict:
-    t0 = time.perf_counter()
-    result = api_post(base_url, "/api/auth/login", {
-        "username": "stability_test_user",
-        "password": "test123456",
-    })
-    latency = time.perf_counter() - t0
-    return {
-        "test": "login",
-        "success": result["ok"] or result["status"] == 401,
-        "latency_ms": round(latency * 1000, 1),
-    }
-
-
-def test_sessions_list(base_url: str, token: str) -> dict:
-    t0 = time.perf_counter()
-    result = api_get(base_url, "/api/sessions", token)
-    latency = time.perf_counter() - t0
-    return {
-        "test": "sessions_list",
-        "success": result["ok"],
-        "latency_ms": round(latency * 1000, 1),
-    }
-
-
-def test_chat_stream(base_url: str, token: str, session_id: str) -> dict:
-    t0 = time.perf_counter()
-    result = api_post(base_url, "/api/chat/stream", {
-        "session_id": session_id,
-        "content": "你好，请简单介绍一下自己",
-    }, token)
-    latency = time.perf_counter() - t0
-    return {
-        "test": "chat_stream",
-        "success": result["ok"],
-        "latency_ms": round(latency * 1000, 1),
-    }
-
-
-def run_single_round(base_url: str, token: str, session_id: str) -> list:
-    results = []
-    results.append(test_health(base_url))
-    results.append(test_sessions_list(base_url, token))
-    if session_id:
-        results.append(test_chat_stream(base_url, token, session_id))
+        results.append(test_chat_stream(base_url, token, owned_id))
+    finally:
+        results.append(measured('cleanup', lambda: api_request(
+            base_url, f'/api/sessions/{owned_id}', token, method='DELETE')))
     return results
 
 
+def summarize(results):
+    per_test = {}
+    for row in results:
+        stats = per_test.setdefault(row['test'], {'total': 0, 'success': 0, 'latency_sum': 0})
+        stats['total'] += 1
+        stats['success'] += int(row['success'])
+        stats['latency_sum'] += row.get('latency_ms', 0)
+    for stats in per_test.values():
+        stats['success_rate'] = round(stats['success'] / stats['total'] * 100, 2)
+        stats['avg_latency_ms'] = round(stats.pop('latency_sum') / stats['total'], 1)
+    count = len(results)
+    rate = sum(row['success'] for row in results) / count * 100 if count else 0
+    average = sum(row.get('latency_ms', 0) for row in results) / count if count else None
+    latency_pass = bool(count) and all(s['avg_latency_ms'] <= 3000 for s in per_test.values())
+    cleanup_pass = all(row['success'] for row in results if row['test'] == 'cleanup')
+    return {'total_requests': count, 'successful_requests': sum(row['success'] for row in results),
+            'success_rate': round(rate, 2), 'avg_latency_ms': average,
+            'avg_latency': format_latency(average / 1000) if average is not None else '-',
+            'pass_target_95': bool(count) and rate >= 95, 'pass_target_latency': latency_pass,
+            'cleanup_pass': cleanup_pass, 'per_test': per_test,
+            'pass': bool(count) and rate >= 95 and latency_pass and cleanup_pass}
+
+
 def main():
-    ap = argparse.ArgumentParser(description="系统稳定性测试")
-    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
-    ap.add_argument("--concurrent", type=int, default=5, help="并发数")
-    ap.add_argument("--rounds", type=int, default=20, help="测试轮数")
-    ap.add_argument("--report-dir", default=os.path.join(os.path.dirname(__file__), "reports"))
-    args = ap.parse_args()
-
-    print(f"[stability] 目标: {args.base_url}")
-    print(f"[stability] 并发: {args.concurrent}, 轮数: {args.rounds}")
-
-    health = test_health(args.base_url)
-    if not health["success"]:
-        print("[stability] 后端服务不可用，请先启动后端")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base-url', default='http://127.0.0.1:8080')
+    parser.add_argument('--token', default=os.environ.get('EVAL_TOKEN', ''))
+    parser.add_argument('--concurrent', type=int, default=5)
+    parser.add_argument('--rounds', type=int, default=20)
+    parser.add_argument('--report-dir', default=os.path.join(os.path.dirname(__file__), 'reports'))
+    args = parser.parse_args()
+    if not args.token or args.concurrent < 1 or args.rounds < 1:
+        parser.error('需要测试账号令牌，且 concurrent/rounds 必须为正数')
+    identity = api_get(args.base_url, '/api/auth/me', args.token)
+    if not identity['ok']:
+        print('[stability] 测试账号认证失败')
         return 1
-
-    token = ""
-    session_id = ""
-    try:
-        reg_result = api_post(args.base_url, "/api/auth/register", {
-            "username": f"stability_test_{int(time.time())}",
-            "password": "test123456",
-        })
-        login_data = {
-            "username": f"stability_test_{int(time.time())}",
-            "password": "test123456",
-        }
-    except Exception:
-        pass
-
-    login_result = api_post(args.base_url, "/api/auth/login", {
-        "username": "test",
-        "password": "test",
-    })
-
-    all_results = []
-    total_requests = 0
-    successful_requests = 0
-    total_latency = 0.0
-    start_time = time.perf_counter()
-
-    print(f"\n[stability] 开始稳定性测试...")
-
-    for round_num in range(args.rounds):
-        round_results = []
-        with ThreadPoolExecutor(max_workers=args.concurrent) as executor:
-            futures = []
-            for _ in range(args.concurrent):
-                futures.append(executor.submit(run_single_round, args.base_url, token, session_id))
-
+    results = []
+    started = time.perf_counter()
+    for _ in range(args.rounds):
+        with ThreadPoolExecutor(max_workers=args.concurrent) as pool:
+            futures = [pool.submit(run_single_round, args.base_url, args.token) for _ in range(args.concurrent)]
             for future in as_completed(futures):
                 try:
-                    results = future.result()
-                    round_results.extend(results)
-                except Exception as e:
-                    round_results.append({
-                        "test": "unknown",
-                        "success": False,
-                        "latency_ms": 0,
-                        "error": str(e),
-                    })
-
-        for r in round_results:
-            total_requests += 1
-            if r["success"]:
-                successful_requests += 1
-            total_latency += r.get("latency_ms", 0)
-            all_results.append(r)
-
-        if (round_num + 1) % 10 == 0:
-            current_rate = successful_requests / total_requests * 100
-            print(f"  进度: {round_num+1}/{args.rounds}  成功率: {current_rate:.1f}%")
-
-    elapsed = time.perf_counter() - start_time
-    success_rate = successful_requests / total_requests * 100 if total_requests else 0
-    avg_latency = total_latency / total_requests if total_requests else 0
-
-    per_test = {}
-    for r in all_results:
-        t = r["test"]
-        if t not in per_test:
-            per_test[t] = {"total": 0, "success": 0, "latency_sum": 0}
-        per_test[t]["total"] += 1
-        if r["success"]:
-            per_test[t]["success"] += 1
-        per_test[t]["latency_sum"] += r.get("latency_ms", 0)
-
-    per_test_report = {}
-    for t, stats in per_test.items():
-        per_test_report[t] = {
-            "total": stats["total"],
-            "success": stats["success"],
-            "success_rate": round(stats["success"] / stats["total"] * 100, 1) if stats["total"] else 0,
-            "avg_latency_ms": round(stats["latency_sum"] / stats["total"], 1) if stats["total"] else 0,
-        }
-
-    report = {
-        "module": "stability",
-        "base_url": args.base_url,
-        "concurrent": args.concurrent,
-        "rounds": args.rounds,
-        "elapsed_s": round(elapsed, 2),
-        "total_requests": total_requests,
-        "successful_requests": successful_requests,
-        "success_rate": round(success_rate, 2),
-        "pass_target_95": success_rate >= 95.0,
-        "avg_latency_ms": round(avg_latency, 1),
-        "avg_latency": format_latency(avg_latency / 1000),
-        "pass_target_latency": avg_latency <= 3000,
-        "per_test": per_test_report,
-    }
-
-    out = write_report(report, args.report_dir, "stability_report")
-
-    print(f"\n=== 稳定性测试结果 ===")
-    print(f"  总请求数: {total_requests}")
-    print(f"  成功请求: {successful_requests}")
-    print(f"  成功率: {success_rate:.2f}% (目标 >= 95%) -> {'PASS' if success_rate >= 95 else 'FAIL'}")
-    print(f"  平均延迟: {format_latency(avg_latency / 1000)} (目标 <= 3s) -> {'PASS' if avg_latency <= 3000 else 'FAIL'}")
-    print(f"  测试耗时: {elapsed:.1f}s")
-    print(f"\n  各接口详情:")
-    for t, stats in per_test_report.items():
-        print(f"    {t}: {stats['success_rate']}% ({stats['total']}次, avg={stats['avg_latency_ms']}ms)")
-    print(f"\n  报告: {out}")
-    return 0 if success_rate >= 95 else 1
+                    results.extend(future.result())
+                except Exception as exc:
+                    results.append({'test': 'worker', 'success': False, 'latency_ms': 0, 'error': str(exc)})
+    report = dict(summarize(results), module='stability', concurrent=args.concurrent,
+                  rounds=args.rounds, elapsed_s=round(time.perf_counter() - started, 2), results=results)
+    print(write_report(report, args.report_dir, 'stability_report'))
+    return 0 if report['pass'] else 1
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

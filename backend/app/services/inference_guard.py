@@ -16,7 +16,7 @@ class InferenceGuardMiddleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "").rstrip("/")
-        protected = (path == "/api/chat" or path.startswith("/api/chat/")
+        protected = (path == "/api/chat" or path.startswith("/api/chat/") or path.startswith('/api/learning/')
                      or (path.startswith("/api/sessions/") and (path.endswith("/messages") or path.endswith("/export")))
                      or path in ("/api/knowledge/import", "/api/knowledge/import/json",
                                  "/api/knowledge/rebuild-index"))

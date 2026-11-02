@@ -33,14 +33,14 @@ class BatchTwoTests(unittest.TestCase):
     def test_production_refuses_development_sms_configuration(self):
         with self.assertRaises(ValueError): Settings(_env_file=None,USE_MYSQL=False,SECRET_KEY='k'*48,APP_ENV='production',SMS_DEV_MODE=True)
     def test_development_sms_requires_loopback_even_when_enabled(self):
-        request=SimpleNamespace(client=SimpleNamespace(host='203.0.113.1'))
+        request=SimpleNamespace(client=SimpleNamespace(host='203.0.113.1'), headers={})
         with patch.object(auth.settings,'APP_ENV','development'),patch.object(auth.settings,'SMS_DEV_MODE',True),patch.object(auth.settings,'SMS_API_URL',''),patch.object(auth.settings,'SMS_API_KEY',''):
             with self.assertRaises(HTTPException) as error:
                 asyncio.run(auth.send_sms_code(auth.SendCodeRequest(phone='13800000000'),request,self.db))
         self.assertEqual(error.exception.status_code,503)
         self.assertEqual(self.db.query(SmsChallenge).count(),0)
     def test_development_code_is_returned_only_locally_and_not_stored_plaintext(self):
-        request=SimpleNamespace(client=SimpleNamespace(host='127.0.0.1'))
+        request=SimpleNamespace(client=SimpleNamespace(host='127.0.0.1'), headers={})
         with patch.object(auth.settings,'APP_ENV','development'),patch.object(auth.settings,'SMS_DEV_MODE',True),patch.object(auth.settings,'SMS_API_URL',''),patch.object(auth.settings,'SMS_API_KEY',''):
             response=asyncio.run(auth.send_sms_code(auth.SendCodeRequest(phone='13800000000'),request,self.db))
         row=self.db.query(SmsChallenge).one()

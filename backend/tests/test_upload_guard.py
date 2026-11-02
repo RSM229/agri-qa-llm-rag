@@ -10,6 +10,8 @@ import io
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
+from typing import Iterator
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, UploadFile
@@ -48,7 +50,8 @@ def _real_jpeg() -> bytes:
     return buffer.getvalue()
 
 
-def _real_db(tmp_path: str) -> Session:
+@contextmanager
+def _real_db(tmp_path: str) -> Iterator[Session]:
     """B5-16 后 get_file/upload_file 会查 CaseRecord、FileMeta 与用户配额，
     Mock() 不可迭代，这里用真实 SQLite 会话。db_path 应与上传目录分开，
     否则 sqlite 文件会混进「落盘了哪些文件」的断言。"""
@@ -60,7 +63,11 @@ def _real_db(tmp_path: str) -> Session:
     session = Session(engine)
     session.add(User(id="test", username="test", password_hash="x", role="user"))
     session.commit()
-    return session
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
 
 
 class SniffImageTests(unittest.TestCase):
@@ -135,23 +142,23 @@ class UploadRouteTests(unittest.TestCase):
     def test_server_decides_extension_from_content(self, storage):
         # 客户端把 PNG 说成 .html，落盘仍必须是 .png，否则回放就会变成页面。
         # 上传现在还会过 Pillow 解码与像素校验，因此用真实 PNG 而非裸魔数。
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _real_db(tmp) as db:
             with patch.object(settings, "UPLOAD_DIR", tmp):
                 result = asyncio.run(upload_file(file=_upload(_real_png(), "evil.html"),
                                                  session_id="", current_user={"id": "test"},
-                                                 db=_real_db(tmp)))
+                                                 db=db))
                 saved = [f for f in os.listdir(tmp) if f != "db"]
             self.assertTrue(result["filename"].endswith(".png"))
             self.assertEqual(saved, [result["filename"]])
 
     def test_undecodable_image_is_rejected_by_pixel_validation(self):
         # 只有魔数、无法解码的伪图片必须在落盘前被拒（B5-17 完整校验）
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _real_db(tmp) as db:
             with patch.object(settings, "UPLOAD_DIR", tmp):
                 with self.assertRaises(HTTPException) as error:
                     asyncio.run(upload_file(file=_upload(PNG_HEADER, "fake.png"),
                                             session_id="", current_user={"id": "test"},
-                                            db=_real_db(tmp)))
+                                            db=db))
                 self.assertEqual(error.exception.status_code, 422)
                 self.assertEqual([f for f in os.listdir(tmp) if f.endswith(".png")], [])
 
@@ -186,11 +193,10 @@ class DownloadRouteTests(unittest.TestCase):
 
     def test_image_response_carries_hardening_headers(self):
         # B5-16 后 get_file 会查 FileMeta 与已发布案例，Mock() 不可迭代，用真实会话
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _real_db(tmp) as db:
             name = "a.jpg"
             with open(os.path.join(tmp, name), "wb") as fh:
                 fh.write(_real_jpeg())
-            db = _real_db(tmp)
             db.add(FileMeta(id="f1", user_id="test", filename=name, file_type="image/jpeg"))
             db.commit()
             with patch.object(settings, "UPLOAD_DIR", tmp):
@@ -201,11 +207,10 @@ class DownloadRouteTests(unittest.TestCase):
 
     def test_private_image_requires_owner_or_privileged_role(self):
         # B5-16：私有图片对匿名与他人一律 404，属主与专家/管理员可读
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _real_db(tmp) as db:
             name = "b.jpg"
             with open(os.path.join(tmp, name), "wb") as fh:
                 fh.write(_real_jpeg())
-            db = _real_db(tmp)
             db.add(FileMeta(id="f2", user_id="test", filename=name, file_type="image/jpeg"))
             db.commit()
             with patch.object(settings, "UPLOAD_DIR", tmp):
@@ -218,12 +223,11 @@ class DownloadRouteTests(unittest.TestCase):
 
     def test_published_case_image_is_anonymously_accessible(self):
         # B5-8/16：仅被已发布案例引用的图片才允许匿名读取（原始诊断图片不公开）
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _real_db(tmp) as db:
             name = "c.jpg"
             url = f"/api/files/{name}"
             with open(os.path.join(tmp, name), "wb") as fh:
                 fh.write(_real_jpeg())
-            db = _real_db(tmp)
             db.add(FileMeta(id="f3", user_id="test", filename=name, file_type="image/jpeg"))
             db.add(CaseRecord(id="case1", images=[url], status="published",
                               question="公开问题", expert_diagnosis="结论"))

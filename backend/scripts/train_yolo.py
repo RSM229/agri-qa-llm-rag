@@ -95,8 +95,42 @@ def split_train_val(data_yaml: Path, val_ratio: float = 0.1):
     return data_yaml, moved
 
 
+def publish_best(project: Path, save_to: Path) -> bool:
+    """把 runs 目录下的 best.pt 复制到部署路径 (local_yolo.YOLO_WEIGHTS)."""
+    best = find_best(project)
+    if best is None:
+        print(f"[WARN] 未找到 best.pt (project={project})")
+        return False
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(best, save_to)
+    print(f"\n✓ 最佳权重已复制到: {save_to}")
+    print("  通过该路径替换 local_yolo.py/YOLO_WEIGHTS 即可在系统中启用")
+    return True
+
+
 def train(args):
     from ultralytics import YOLO
+
+    # --- 续训分支: 从 last.pt 恢复 epoch / 优化器 / 数据配置 ---
+    if args.resume:
+        ckpt = Path(args.resume_weights).resolve()
+        if not ckpt.exists():
+            print(f"[X] 续训权重不存在: {ckpt}")
+            return False
+        print("=" * 60)
+        print("YOLO 病虫害区域检测 —— 续训 (resume)")
+        print(f"  断点: {ckpt}")
+        print("=" * 60)
+        model = YOLO(str(ckpt))
+        # resume=True 会读取断点内的 train_args(含 data/project/name/epochs),
+        # 因此不需要(也不应)再传 data/epochs 等参数, 否则会覆盖成新训练。
+        model.train(resume=True)
+        publish_best(RESULT_DIR / args.run_name, args.save_to)
+        return True
+
+    if not args.data:
+        print("[X] 非续训模式必须提供 --data")
+        return False
 
     data_yaml = Path(args.data).resolve()
     if not data_yaml.exists():
@@ -135,14 +169,7 @@ def train(args):
         seed=args.seed,
     )
 
-    best = find_best(RESULT_DIR / args.run_name)
-    if best is not None:
-        MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(best, args.save_to)
-        print(f"\n✓ 最佳权重已复制到: {args.save_to}")
-        print(f"  通过该路径替换 local_yolo.py/YOLO_WEIGHTS 即可在系统中启用")
-    else:
-        print(f"[WARN] 未找到 best.pt (project={RESULT_DIR / args.run_name})")
+    publish_best(RESULT_DIR / args.run_name, args.save_to)
     return True
 
 
@@ -157,6 +184,9 @@ def evaluate(args):
         print(f"[X] 权重不存在: {args.weights}")
         return False
 
+    if not args.data:
+        print("[X] --eval 模式必须提供 --data")
+        return False
     data_yaml = Path(args.data).resolve()
     model = YOLO(str(model_path))
     results = model.val(data=str(data_yaml), imgsz=args.imgsz,
@@ -168,7 +198,11 @@ def evaluate(args):
 
 def main():
     parser = argparse.ArgumentParser(description="YOLOv11 病虫害区域检测训练")
-    parser.add_argument("--data", required=True, help="YOLO 数据集的 data.yaml 路径")
+    parser.add_argument("--data", help="YOLO 数据集的 data.yaml 路径 (续训时可不传)")
+    parser.add_argument("--resume", action="store_true",
+                        help="从 last.pt 续训(恢复 epoch/优化器/数据配置, 忽略 --data/--epochs)")
+    parser.add_argument("--resume-weights", default=str(RESULT_DIR / "cropdisease" / "weights" / "last.pt"),
+                        help="续训断点路径(默认 runs/cropdisease/weights/last.pt)")
     parser.add_argument("--model", default="yolo11n", help="模型变体: yolo11n/s/m/l/x (默认 yolo11n)")
     parser.add_argument("--pretrained", default="", help="预训练权重路径(默认自动下载 {model}.pt)")
     parser.add_argument("--epochs", type=int, default=30, help="训练轮次 (默认 30)")

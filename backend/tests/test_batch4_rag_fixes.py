@@ -7,7 +7,7 @@ import sys
 import threading
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch

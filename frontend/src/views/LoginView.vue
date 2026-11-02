@@ -57,7 +57,7 @@
         </div>
 
         <h2 class="form-title">{{ isLoginMode ? '欢迎回来' : '创建账号' }}</h2>
-        <p class="form-subtitle">{{ isLoginMode ? '登录后体验智能农业问答' : '注册后即可开始使用' }}</p>
+        <p class="form-subtitle">{{ isLoginMode ? '登录后体验智能农业问答' : '请使用管理员提供的一次性邀请码注册' }}</p>
 
         <el-form :model="form" ref="formRef" label-position="top" class="login-form">
           <el-form-item label="用户名" prop="username">
@@ -84,6 +84,9 @@
           <el-form-item v-if="!isLoginMode" label="邮箱（用于账号联系）" prop="email">
             <el-input v-model="form.email" type="email" placeholder="选填" size="large" />
           </el-form-item>
+          <el-form-item v-if="!isLoginMode" label="一次性邀请码" prop="invitation_code">
+            <el-input v-model="form.invitation_code" placeholder="请联系管理员获取与用户名、邮箱对应的邀请码" size="large" />
+          </el-form-item>
           <div class="account-links">
             <el-checkbox v-model="agreed">我已阅读并同意 <router-link to="/privacy" target="_blank">隐私政策</router-link></el-checkbox>
             <el-button v-if="isLoginMode" text type="primary" @click="forgotVisible = true">忘记密码？</el-button>
@@ -107,6 +110,7 @@
 </template>
 
 <script setup lang="ts">
+import { newPasswordError } from '@/utils/password'
 import { ref, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
@@ -126,6 +130,7 @@ const form = reactive({
   username: '',
   password: '',
   confirmPassword: '',
+  invitation_code: '',
   email: '',
 })
 
@@ -159,8 +164,8 @@ const handleRegister = async () => {
     ElMessage.warning('请填写完整信息')
     return
   }
-  if (form.password.length < 6) {
-    ElMessage.warning('密码长度至少6位')
+  if (newPasswordError(form.password)) {
+    ElMessage.warning(newPasswordError(form.password))
     return
   }
   if (form.password !== form.confirmPassword) {
@@ -169,7 +174,7 @@ const handleRegister = async () => {
   }
   submitting.value = true
   try {
-    await authStore.register({ username: form.username, password: form.password, email: form.email || undefined })
+    await authStore.register({ username: form.username, password: form.password, email: form.email || undefined, invitation_code: form.invitation_code })
     ElMessage.success('注册成功')
     router.push('/')
   } catch {

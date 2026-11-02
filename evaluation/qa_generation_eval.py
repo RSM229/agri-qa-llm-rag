@@ -9,7 +9,7 @@
   - llm     : 用 judge 模型判断回答是否覆盖核心要点(更准,有 API 成本)
 
 用法:
-  python -m evaluation.qa_generation_eval --sample 30                    # 默认 DeepSeek + RAG + keyword
+  python -m evaluation.qa_generation_eval --sample 30                    # 默认遵循本地/云端配置；关键词覆盖率
   python -m evaluation.qa_generation_eval --base-url <url> --api-key <k> --model <m> --judge llm
   python -m evaluation.qa_generation_eval --no-retrieve                  # 对比: 关闭 RAG
   python -m evaluation.qa_generation_eval --mock                          # 离线自测流程
@@ -38,6 +38,8 @@ def load_qa_pairs(qa_path: str) -> list[dict]:
 
 
 def _default_endpoint(settings):
+    if settings.LOCAL_ONLY or not settings.ALLOW_CLOUD_API:
+        return settings.OLLAMA_BASE_URL.rstrip("/") + "/v1", "ollama", settings.OLLAMA_DEFAULT_MODEL
     if settings.DEEPSEEK_API_KEY:
         return settings.DEEPSEEK_API_URL, settings.DEEPSEEK_API_KEY, settings.DEEPSEEK_DEFAULT_MODEL
     if settings.ZHIPU_API_KEY:
@@ -76,7 +78,7 @@ def keyword_judge(gt: str, answer: str) -> bool:
         return False
     frags = _key_fragments(gt)
     if not frags:
-        return len(answer.strip()) >= 20
+        return bool(gt.strip()) and gt.strip() in answer
     hits = sum(1 for f in frags if f in answer)
     return hits >= max(1, round(len(frags) * 0.5))
 
@@ -93,28 +95,25 @@ JUDGE_PROMPT = (
 def llm_judge(base_url: str, api_key: str, judge_model: str,
               gt: str, answer: str, max_tokens: int = 8) -> bool:
     prompt = JUDGE_PROMPT.format(gt=gt[:1500], answer=answer[:1500])
-    try:
-        resp = chat_completion(base_url, api_key, judge_model,
-                               [{"role": "user", "content": prompt}],
-                               max_tokens=max_tokens, temperature=0)
-        return resp.strip().startswith("是")
-    except Exception:
-        return keyword_judge(gt, answer)
+    resp = chat_completion(base_url, api_key, judge_model,
+                           [{"role": "user", "content": prompt}],
+                           max_tokens=max_tokens, temperature=0).strip()
+    if resp not in ("是", "否"):
+        raise ValueError("judge返回值不是有效的是/否")
+    return resp == "是"
 
 
 def build_request_messages(question: str, retrieve_enabled: bool, top_k: int):
     if not retrieve_enabled:
         return [{"role": "user", "content": question}]
-    try:
-        from app.services.rag.retriever import retrieve
-        from app.services.rag.prompt import build_rag_system_prompt
-        docs = retrieve(question, top_k=top_k)
-        if not docs:
-            return [{"role": "user", "content": question}]
-        system = build_rag_system_prompt(docs)
-        return [{"role": "system", "content": system}, {"role": "user", "content": question}]
-    except Exception:
-        return [{"role": "user", "content": question}]
+    from app.services.rag.retriever import retrieve_with_details
+    from app.services.rag.prompt import build_rag_system_prompt
+    from app.config import settings
+    docs = retrieve_with_details(question, top_k=top_k,
+                                 initial_k=settings.RAG_INITIAL_K, rerank=settings.RAG_RERANK)
+    docs = [doc for doc in docs if doc.get("score", 0) >= settings.RAG_MIN_SCORE]
+    system = build_rag_system_prompt(docs)
+    return [{"role": "system", "content": system}, {"role": "user", "content": question}]
 
 
 def mock_answer(question: str, gt: str) -> str:
@@ -139,7 +138,8 @@ def evaluate(args) -> dict:
     print(f"[gen] 评测样本: {len(rows)} | RAG={('on' if args.retrieve else 'off')} | "
           f"judge={args.judge} | model={model or '(mock)'}")
 
-    passed, failed, errors = 0, 0, 0
+    judge_model = args.judge_model or model
+    passed, failed, errors, judge_errors = 0, 0, 0, 0
     lat_sum, lat_n = 0.0, 0
     results = []
     for row in rows:
@@ -158,17 +158,24 @@ def evaluate(args) -> dict:
                 lat_n += 1
             except Exception as e:
                 errors += 1
+                results.append({"question": q, "pass": False, "error": str(e)})
                 print(f"  [gen] 请求失败 '{q[:30]}': {e}")
                 continue
 
-        ok = (llm_judge(base_url, api_key, args.judge_model, gt, answer)
-              if args.judge == "llm" and not args.mock
-              else keyword_judge(gt, answer))
+        try:
+            ok = (llm_judge(base_url, api_key, judge_model, gt, answer)
+                  if args.judge == "llm" and not args.mock
+                  else keyword_judge(gt, answer))
+        except Exception as exc:
+            judge_errors += 1
+            results.append({"question": q, "pass": False, "judge_error": str(exc)})
+            continue
         passed += 1 if ok else 0
         failed += 0 if ok else 1
         results.append({"question": q[:60], "pass": ok, "answer": answer[:120]})
 
-    total = passed + failed
+    total = len(rows)  # 请求及判分失败不得从分母消失。
+    semantic = args.judge == "llm" and not args.mock
     report = {
         "module": "qa_generation",
         "model": model or "mock",
@@ -176,10 +183,15 @@ def evaluate(args) -> dict:
         "judge": args.judge,
         "samples": total,
         "errors": errors,
-        "accuracy": round(passed / total * 100, 2) if total else 0,
+        "judge_errors": judge_errors,
+        "evaluation_scope": "direct_model_not_end_to_end",
+        "metric": "llm_judged_accuracy" if semantic else "keyword_coverage",
+        "score": round(passed / total * 100, 2) if total else 0,
+        "accuracy": (round(passed / total * 100, 2) if total else 0) if semantic else None,
+        "keyword_coverage": None if semantic else (round(passed / total * 100, 2) if total else 0),
         "avg_latency_s": round(lat_sum / lat_n, 2) if lat_n else 0,
-        "target": 85.0,
-        "pass": (passed / total >= 0.85) if total else False,
+        "target": 85.0 if semantic else None,
+        "pass": bool(total and passed / total >= 0.85) if semantic else None,
         "examples": results,
     }
     return report
@@ -208,10 +220,11 @@ def main():
         args.judge_model = args.model
 
     report = evaluate(args)
-    print(f"\n=== LLM 生成准确率 ===\n  {report['accuracy']}% "
+    print(f"\n=== {report['metric']} ===\n  {report['score']}% "
           f"(RAG={'on' if report['retrieve_enabled'] else 'off'}, judge={report['judge']}, "
           f"样本 {report['samples']}, 平均延迟 {report['avg_latency_s']}s)")
-    print(f"  目标 >= 85% -> {'PASS' if report['pass'] else 'FAIL'}")
+    print("  关键词/模拟结果仅验证覆盖率与流程，不作准确率达标结论。" if report['pass'] is None
+          else f"  目标 >= 85% -> {'PASS' if report['pass'] else 'FAIL'}")
 
     out = write_report(report, args.report_dir, "qa_generation_report")
     print(f"[gen] 报告已写入: {out}")

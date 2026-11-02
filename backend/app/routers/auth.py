@@ -662,7 +662,14 @@ def update_settings(
     db: Annotated[Session, Depends(get_db)]
 ):
     storage = StorageService(db)
-    storage.update_user_settings(current_user["id"], request.settings)
+    # Memory has its own validated API; saving an older preferences page must
+    # neither enable it nor overwrite or resurrect a user's cleared memory.
+    db.query(User).filter(User.id == current_user['id']).update({User.id: User.id}, synchronize_session=False)
+    existing = storage.get_user_settings(current_user['id']) or {}
+    values = {key: value for key, value in request.settings.items() if key != 'learning_memory'}
+    if 'learning_memory' in existing:
+        values['learning_memory'] = existing['learning_memory']
+    storage.update_user_settings(current_user["id"], values)
     return {"success": True, "message": "设置已保存"}
 
 

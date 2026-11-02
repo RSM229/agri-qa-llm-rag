@@ -62,7 +62,7 @@ def load_ip102_mapping():
     return mapping
 
 
-def load_ip102_split(split_name, class_mapping):
+def load_ip102_split(split_name, class_mapping, *, legacy_mapping=False):
     """加载 IP102 训练/验证/测试集, 返回 [(path, label)]."""
     split_dir = IP102_DIR / split_name
     samples = []
@@ -75,6 +75,8 @@ def load_ip102_split(split_name, class_mapping):
             cls_id = int(cls_dir.name)
         except ValueError:
             continue
+        # classification folders and split lists are zero-based; classes.json is one-based.
+        cls_id = cls_id if legacy_mapping else cls_id + 1
         if cls_id not in class_mapping:
             continue
         label = class_mapping[cls_id]
@@ -101,7 +103,7 @@ def load_txt_split(ds_name, split_name):
             if len(parts) < 2:
                 continue
             rel = parts[0]
-            cls_id = int(parts[1])
+            cls_id = int(parts[1]) + 1
             if cls_id not in mapping:
                 continue
             fp = IP102_DIR / rel

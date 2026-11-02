@@ -20,8 +20,8 @@
 import argparse
 import json
 import os
+import re
 import sys
-from difflib import SequenceMatcher
 
 MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                           "..", "..", "speech", "models"))
@@ -40,18 +40,38 @@ def load_transcripts(path: str):
 
 
 def load_audio(audio_dir: str):
+    """递归扫描录音目录(支持 recordings/<dialect>/<speaker>/<id>.m4a 分层存放)。"""
     out = {}
     if not audio_dir or not os.path.isdir(audio_dir):
         return out
-    for name in sorted(os.listdir(audio_dir)):
-        if name.lower().endswith((".wav", ".mp3", ".flac", ".m4a")):
-            out[infer_id(name)] = os.path.join(audio_dir, name)
+    for dirpath, _, files in os.walk(audio_dir):
+        for name in sorted(files):
+            if name.lower().endswith((".wav", ".mp3", ".flac", ".m4a")):
+                out[infer_id(name)] = os.path.join(dirpath, name)
     return out
 
 
 def cer(ref: str, hyp: str) -> float:
-    ratio = SequenceMatcher(None, ref, hyp).ratio()
-    return round(1 - ratio, 4)
+    """字符错误率 = 编辑距离 / 参考长度。
+
+    旧实现用 difflib.SequenceMatcher.ratio() 的 1-ratio,那是「相似度」不是 CER:
+    参考与假设长度不一致时会系统性偏低,长句上尤其明显。此处改为标准口径,
+    与 evaluation/common.py 一致(仅多一步去标点,避免标点差异被算成错字)。
+    """
+    punct = re.compile(r"[\s，。；、！？：,;!?:'\"“”‘’()（）《》\-—…·]")
+    r = punct.sub("", (ref or "")).lower()
+    h = punct.sub("", (hyp or "")).lower()
+    if not r:
+        return 0.0
+    m, n = len(r), len(h)
+    prev = list(range(n + 1))
+    for i in range(1, m + 1):
+        cur = [i] + [0] * n
+        for j in range(1, n + 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                         prev[j - 1] + (0 if r[i - 1] == h[j - 1] else 1))
+        prev = cur
+    return round(prev[n] / m, 4)
 
 
 def load_sensevoice():

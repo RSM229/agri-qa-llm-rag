@@ -154,6 +154,36 @@ class Feedback(Base):
     comment = Column(Text)
     status = Column(String(20), default="submitted")  # submitted, reviewing, resolved
     reply = Column(Text, default="")
+    # B7-6：乐观锁版本号 + 处理审计历史（meta['history']）。
+    version = Column(Integer, nullable=False, default=1, server_default="1")
+    meta = Column("metadata", JSON, default=dict)
+    created_at = Column(DateTime, default=func.current_timestamp())
+    updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
+
+
+class LearningSample(Base):
+    __tablename__ = 'learning_samples'
+    __table_args__ = (UniqueConstraint('user_id', 'source_key', name='uq_learning_owner_source'),)
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    source_key = Column(String(100), nullable=False)
+    kind = Column(String(12), nullable=False)
+    priority = Column(Integer, nullable=False, default=50)
+    question = Column(Text, default='')
+    proposed_answer = Column(Text, default='')
+    corrected_answer = Column(Text, default='')
+    file_id = Column(String(36), ForeignKey('file_meta.id', ondelete='CASCADE'))
+    crop = Column(String(100), default='')
+    disease = Column(String(100), default='')
+    source_url = Column(String(500), default='')
+    status = Column(String(20), nullable=False, default='pending', index=True)
+    consent = Column(Boolean, nullable=False, default=False)
+    privacy_checked = Column(Boolean, nullable=False, default=False)
+    version = Column(Integer, nullable=False, default=1)
+    reviewer_id = Column(String(36), ForeignKey('users.id', ondelete='SET NULL'))
+    review_note = Column(Text, default='')
+    knowledge_id = Column(String(36), ForeignKey('knowledge.id', ondelete='SET NULL'))
     created_at = Column(DateTime, default=func.current_timestamp())
     updated_at = Column(DateTime, default=func.current_timestamp(), onupdate=func.current_timestamp())
 

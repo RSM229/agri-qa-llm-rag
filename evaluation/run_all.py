@@ -43,8 +43,9 @@ def main():
              "HTTP_PROXY": "http://127.0.0.1:7890",
              "PYTHONIOENCODING": "utf-8"}
 
+    failures = []
     if not args.skip_qa:
-        run(["evaluation.qa_eval", "--sample", str(args.qa_sample)], proxy)
+        failures.append(run(["evaluation.qa_eval", "--sample", str(args.qa_sample)], proxy))
 
     if not args.skip_image:
         # 只在用户显式指定时才透传,否则交给 image_eval 自己的默认值
@@ -54,17 +55,22 @@ def main():
             img_args += ["--epochs", str(args.image_epochs)]
         if args.image_max_per_class is not None:
             img_args += ["--max-per-class", str(args.image_max_per_class)]
-        run(img_args, proxy)
+        failures.append(run(img_args, proxy))
 
     if not args.skip_asr:
         # ASR 已下载模型/语料,离线运行
-        run(["evaluation.asr_eval", "--sample", str(args.asr_sample)],
-            {"PYTHONIOENCODING": "utf-8"})
+        failures.append(run(["evaluation.asr_eval", "--sample", str(args.asr_sample)],
+            {"PYTHONIOENCODING": "utf-8"}))
+
+    if any(failures):
+        print("[eval] 子任务失败，不生成可能混用旧产物的统一报告")
+        return 1
 
     print("\n>>> 生成统一报告\n")
-    subprocess.run([sys.executable, "-m", "evaluation.generate_report"],
-                   cwd=ROOT, env=dict(os.environ, **proxy), text=True)
+    report = subprocess.run([sys.executable, "-m", "evaluation.generate_report"],
+                            cwd=ROOT, env=dict(os.environ, **proxy), text=True)
+    return 0 if report.returncode == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

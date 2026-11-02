@@ -136,7 +136,8 @@ def main():
 
     results = []
     total_cer = []
-    total_n = 0
+    total_n = len(utts)
+    failures = 0
     lat_sum = 0.0
     pass_exact = 0
     # 预热:首条推理含模型冷启动(transformers 图构建/内存分配),CPU 上可达数分钟。
@@ -163,13 +164,14 @@ def main():
             lat = time.perf_counter() - t0
             lats.append(lat)
             lat_sum += lat
+            hyp = (out.get("text") or "").strip()
+            c = cer(ref, hyp)
         except Exception as e:
+            failures += 1
+            results.append({"utt": os.path.basename(name), "reference": ref, "error": str(e), "passed": False})
             print(f"  error {name}: {e}")
             continue
-        hyp = (out.get("text") or "").strip()
-        c = cer(ref, hyp)
         total_cer.append(c)
-        total_n += 1
         if c <= 0.25:
             pass_exact += 1
         results.append({
@@ -187,9 +189,10 @@ def main():
         print("[asr] 无有效评测样本")
         return 1
 
-    avg_cer = sum(total_cer) / total_n
-    accuracy = (1 - avg_cer) * 100
-    avg_lat = lat_sum / total_n
+    successful = total_n - failures
+    avg_cer = sum(total_cer) / successful if successful else None
+    accuracy = (1 - avg_cer) * 100 if avg_cer is not None else None
+    avg_lat = lat_sum / len(lats) if lats else None
     report = {
         "module": "asr",
         "backend": "Taiwan-Tongues-ASR-CE (hak)",
@@ -197,15 +200,19 @@ def main():
         "max_seconds": args.max_seconds,
         "skipped_too_long": skipped_long,
         "samples": total_n,
-        "avg_cer": round(avg_cer, 4),
-        "asr_accuracy_1_cer": round(accuracy, 2),
-        "pass_target_75": accuracy >= 75.0,
+        "successful_samples": successful,
+        "failed_samples": failures,
+        "failure_rate": round(failures / total_n * 100, 2),
+        "cer_scope": "successful_samples_only",
+        "avg_cer": round(avg_cer, 4) if avg_cer is not None else None,
+        "asr_accuracy_1_cer": round(accuracy, 2) if accuracy is not None else None,
+        "pass_target_75": failures == 0 and accuracy is not None and accuracy >= 75.0,
         "pass_rate_cer_le25": round(pass_exact / total_n * 100, 2),
         "warmup_seconds": round(warmup_s, 2) if warmup_s is not None else None,
         "warmup_note": ("首条含模型冷启动,已单列并计入预热、不计入下方延迟统计"
                         if warmup_s is not None else "预热未执行,延迟可能含冷启动"),
-        "avg_inference_latency_s": round(lat_sum / total_n, 2),
-        "avg_inference_latency": format_latency(lat_sum / total_n),
+        "avg_inference_latency_s": round(avg_lat, 2) if avg_lat is not None else None,
+        "avg_inference_latency": format_latency(avg_lat) if avg_lat is not None else "-",
         # 只给平均值看不出分布,冷启动污染时会呈现"均值≈最大值"的病态特征
         "latency_min_s": round(min(lats), 2) if lats else None,
         "latency_max_s": round(max(lats), 2) if lats else None,
@@ -214,12 +221,11 @@ def main():
     }
     out = write_report(report, args.report_dir, "asr_report")
     print(f"\n=== ASR 识别结果 ===")
-    print(f"  平均 CER: {avg_cer:.4f} | 可取率(1-CER): {accuracy:.2f}% (目标>=75%) -> "
-          f"{'PASS(达标)' if accuracy >= 75 else 'FAIL(未达标)'}")
-    print(f"  CER<=0.25 占比: {report['pass_rate_cer_le25']}%")
-    print(f"  平均推理延迟: {format_latency(avg_lat)}")
+    print(f"  条件CER: {avg_cer} | 条件可取率(1-CER): {accuracy}；失败 {failures}/{total_n}")
+    print(f"  整体CER<=0.25占比: {report['pass_rate_cer_le25']}%；达标: {report['pass_target_75']}")
     print(f"[asr] 报告已写入: {out}")
+    return 0 if report["pass_target_75"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

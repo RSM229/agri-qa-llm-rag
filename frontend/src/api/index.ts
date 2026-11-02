@@ -287,6 +287,26 @@ export const fileApi = {
 }
 
 // Feedback API
+export const learningApi = {
+  capabilities: () => request.get<any>('/learning/capabilities'),
+  stats: () => request.get<any>('/learning/stats'),
+  indexHealth: () => request.get<any>('/learning/index-health'),
+  retryIndex: (id: string) => request.post<any>(`/learning/index-retry/${id}`, {}, { timeout: INFERENCE_TIMEOUT }),
+  memory: () => request.get<any>('/learning/memory'),
+  saveMemory: (data: any) => request.put('/learning/memory', data),
+  clearMemory: () => request.delete('/learning/memory'),
+  submit: (data: any) => request.post('/learning/samples', data),
+  mine: (skip = 0) => request.get<any[]>('/learning/samples/me', { params: { skip, limit: 50 } }),
+  withdraw: (id: string) => request.delete(`/learning/samples/${id}`),
+  reviewQueue: (status = 'pending', skip = 0) => request.get<any[]>('/learning/review', { params: { status, skip, limit: 50 } }),
+  review: (id: string, data: any) => request.post(`/learning/samples/${id}/review`, data),
+  image: (id: string) => request.get<Blob>(`/learning/samples/${id}/image`, { responseType: 'blob' }),
+  export: (kind: string) => request.get<Blob>(`/learning/datasets/${kind}`, { responseType: 'blob', timeout: 120000 }),
+  weather: (data: any) => request.post<any>('/learning/tools/weather', data),
+  search: (query: string) => request.post<any>('/learning/tools/search', { query }),
+  plant: (file_id: string) => request.post<any>('/learning/tools/plant', { file_id }, { timeout: INFERENCE_TIMEOUT }),
+}
+
 export const feedbackApi = {
   create: (data: { message_id?: string; session_id?: string; rating: number; category?: string; comment?: string }) =>
     request.post<{ success: boolean; feedback: Feedback }>('/feedback', data),
@@ -297,7 +317,8 @@ export const feedbackApi = {
 
   stats: () => request.get<{ total: number; average_rating: number; negative_count: number; by_category: Record<string, number>; by_rating: Record<string, number> }>('/feedback/stats'),
 
-  update: (id: string, data: { status: string; reply?: string }) =>
+  // B7-6：expected_version 为可选乐观锁，携带旧版本号时若已被他人处理会返回 409。
+  update: (id: string, data: { status?: string; reply?: string; expected_version?: number }) =>
     request.put<{ success: boolean; feedback: Feedback }>(`/feedback/${id}`, data),
 }
 
@@ -306,7 +327,9 @@ export const favoriteApi = {
   create: (data: { item_type: string; item_id?: string; title?: string; content?: string; metadata?: Record<string, any> }) =>
     request.post<{ success: boolean; favorited: boolean; favorite: Favorite }>('/favorites', data),
 
-  list: (item_type?: string) => request.get<Favorite[]>('/favorites', { params: { item_type } }),
+  // B7-11：支持分页，避免一次性加载全部收藏。
+  list: (item_type?: string, skip = 0, limit = 20) =>
+    request.get<Favorite[]>('/favorites', { params: { item_type, skip, limit } }),
 
   check: (item_type: string, item_id: string) =>
     request.get<{ favorited: boolean; favorite_id: string | null }>('/favorites/check', { params: { item_type, item_id } }),

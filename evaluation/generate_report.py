@@ -11,6 +11,7 @@
 """
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -53,6 +54,10 @@ def main():
                     help="把自动摘要写入 EVALUATION_REPORT.md(危险:会覆盖人工维护的权威文档;"
                          "默认只写 reports/AUTO_SUMMARY.md)")
     args = ap.parse_args()
+    # Console encoding must not prevent writing the UTF-8 report on GBK hosts.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
 
     reports = {m: load_report(f"{m}_report") for m in ["qa", "image", "asr"]}
 
@@ -97,7 +102,9 @@ def main():
         val_str = f"{val}%" if isinstance(val, (int, float)) else str(val)
         # 解析目标数值(如 ">= 85%" -> 85)
         threshold = float("".join(ch for ch in meta["target"] if ch.isdigit() or ch == "."))
-        passed = val >= threshold
+        passed = isinstance(val, (int, float)) and math.isfinite(val) and val >= threshold
+        if module == "asr":
+            passed = passed and r.get("failed_samples", 0) == 0
         lines.append(f"| {module} | {meta['metric']} | {meta['target']} | {val_str} | "
                      f"{'PASS' if passed else 'FAIL'} |")
 
@@ -118,7 +125,11 @@ def main():
                      f"hit@5: {qa.get('hit_rates',{}).get('hit@5','-')}%")
         lines.append(f"- 平均检索延迟: {qa.get('avg_retrieval_latency','-')}")
         if qa.get("llm"):
-            lines.append(f"- LLM 回答准确率: {qa['llm'].get('answer_accuracy','-')}%")
+            llm = qa['llm']
+            if llm.get("metric") == "keyword_coverage":
+                lines.append(f"- LLM 关键词覆盖率（非准确率）: {llm.get('keyword_coverage', '-')}%；失败 {llm.get('errors', '-')} 条")
+            else:
+                lines.append("- 旧版 LLM 长度指标不能作为准确率，请重新评测。")
         lines.append("")
 
     if image:
@@ -132,20 +143,26 @@ def main():
 
     if asr:
         lines.append("### 方言识别(ASR)")
-        lines.append(f"- 平均 CER: {asr.get('avg_cer','-')} | "
+        lines.append(f"- 成功样本条件 CER: {asr.get('avg_cer','-')} | "
                      f"可取率(1-CER): {asr.get('asr_accuracy_1_cer','-')}% "
                      f"({'PASS' if asr.get('pass_target_75') else 'FAIL'})")
-        lines.append(f"- 样本: {asr.get('samples','-')} | 后端: {asr.get('backend','-')}")
+        lines.append(f"- 全部样本: {asr.get('samples','-')} | 失败: {asr.get('failed_samples', '未记录')} | 后端: {asr.get('backend','-')}")
+        lines.append(f"- 整体 CER<=0.25 占比（包含失败分母）: {asr.get('pass_rate_cer_le25', '未记录')}%")
         lines.append(f"- 平均推理延迟: {asr.get('avg_inference_latency','-')}")
         lines.append("")
 
     lines.append("## 说明与待办")
     lines.append("")
-    lines.append("- QA: 检索命中率(hit@1)代表 RAG 检索质量;LLM 回答准确率需配置 DeepSeek API 后评估。")
+    lines.append("- QA: 检索命中率与关键词覆盖率不代表语义准确率；语义质量须独立评估。")
     lines.append("- 图像: 基于 MobileNetV3-small 迁移学习(PlantVillage+PlantDoc L1 标注)。")
     lines.append("- ASR: 当前真实方言录音为 0,先用开源 hakka_ttasr 语料评测模型能力;"
                  "待线下采集真实录音后重新评测。")
-    lines.append("- 响应时间: 各模块推理/检索延迟低于 3s 目标。")
+    for module, key in (("qa", "avg_retrieval_latency_s"),
+                        ("image", "avg_inference_latency_s"), ("asr", "avg_inference_latency_s")):
+        value = (reports[module] or {}).get(key)
+        valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        state = "PASS" if valid and value <= 3 else "FAIL" if valid else "未验证"
+        lines.append(f"- {module} 平均延迟（目标 <= 3s）: {value if valid else '缺少有效测量'}；{state}。")
     if stale:
         lines.append("")
         lines.append(f"- ⚠️ **本报告含陈旧输入({', '.join(stale)})**,数字未经口径核对,"

@@ -4,15 +4,13 @@ services:
   mysql:
     image: mysql:8.0
     container_name: agri-rag-mysql
+    restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set a separate MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in root .env}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-ai_assistant}
-      MYSQL_USER: ${MYSQL_USER:?Set MYSQL_USER to a non-root account}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in root .env}
-    entrypoint:
-      - /bin/sh
-      - -ec
-      - 'test "$$MYSQL_ROOT_PASSWORD" != "$$MYSQL_PASSWORD" || { echo "Root and application passwords must differ" >&2; exit 1; }; exec docker-entrypoint.sh mysqld'
+      # 应用侧统一使用 root 连接（2026-10-30 决定），故此处不再创建独立业务账号：
+      # MySQL 官方镜像要求 MYSQL_USER 不能为 root，与 MYSQL_ROOT_PASSWORD 互斥，
+      # 该组合会使容器启动失败，因此初始化阶段只保留 root。
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -26,6 +24,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: agri-rag-backend
+    restart: unless-stopped
     env_file:
       - ./backend/.env
     environment:
@@ -35,8 +34,9 @@ services:
       - USE_MYSQL=true
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
-      - MYSQL_USER=${MYSQL_USER:?Set MYSQL_USER to a non-root account}
+      - MYSQL_USER=${MYSQL_USER:-root}
       - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in root .env}
+      - MYSQL_ALLOW_ROOT=${MYSQL_ALLOW_ROOT:-true}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-ai_assistant}
       - SECRET_KEY=${SECRET_KEY:?Set a random SECRET_KEY of at least 32 characters}
       - RAG_ENABLED=true
@@ -72,6 +72,12 @@ services:
       - ./datasets/speech/models/hakka_ttasr:/opt/hakka-ttasr:ro
       - ./backend/data/asr/hakka-int8:/opt/hakka-int8:ro
       - ./WSYue-ASR:/opt/wsyue-asr:ro
+      # 评测脚本在 backend/ 之外，不在镜像构建上下文内；只读挂载使其随 compose 可用，
+      # 免去每次评测手工 docker cp（否则评测不可复现）。
+      - ./evaluation:/app/evaluation:ro
+      # IP102 图像数据集（只读）：图像模型的训练/评测脚本需要，
+      # 体积大不适合进镜像，故以只读方式挂载供 evaluation/ 与 backend/scripts/ 使用。
+      - ./datasets/images:/app/datasets/images:ro
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -84,6 +90,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: agri-rag-frontend
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8080:80"
     depends_on:

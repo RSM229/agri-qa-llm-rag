@@ -19,8 +19,10 @@ class LoginThrottleTests(unittest.TestCase):
     def tearDown(self):
         self.db.close(); self.engine.dispose()
     def call(self, username='alice', ip='10.0.0.1'):
+        # _client_ip 在 AUTH_TRUSTED_PROXY_HOSTS 非空时会读 request.headers，
+        # 故假请求必须带 headers，否则在容器（已配置 trusted proxy）下会 AttributeError。
         return auth.login(OAuth2PasswordRequestForm(username=username,password='wrong'),
-                          SimpleNamespace(client=SimpleNamespace(host=ip)),self.db)
+                          SimpleNamespace(client=SimpleNamespace(host=ip),headers={}),self.db)
     def test_failure_is_durable_and_locks_after_five(self):
         with patch.object(auth,'verify_password',return_value=False):
             for _ in range(5):

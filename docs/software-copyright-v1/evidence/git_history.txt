@@ -1,0 +1,6 @@
+8ccc70589 2026-09-18T11:12:10+08:00 Aurora229 docs: update web deployment and usage guide
+db5c851d5 2026-09-18T11:05:59+08:00 Aurora229 feat: upload web application and fix speech transcription
+727ca0adb 2026-08-02T00:09:36+08:00 Aurora229 添加README.md项目说明文件
+e858beed9 2026-08-01T23:51:16+08:00 Aurora229 Merge branch 'master' of https://gitee.com/aurora229/agri-qa-llm-rag
+849729e62 2026-08-01T23:50:22+08:00 Aurora229 首次提交：基于大模型与RAG的农业病虫害智能问答系统
+51c3bb670 2026-07-12T09:49:24+08:00 Aurora229 首次提交：基于大模型与RAG的农业病虫害智能问答系统

@@ -12,6 +12,8 @@
 
 依赖(可选): ultralytics, torch, pillow。未安装时优雅降级。
 """
+from app.services.ai.image_worker import bounded_image_inference
+
 import base64
 import io
 import logging
@@ -87,6 +89,7 @@ def yolo_available() -> bool:
         return False
 
 
+@bounded_image_inference
 def detect_disease_regions(image_base64: str) -> Dict[str, Any]:
     """YOLO 检测图像中的疑似病害区域。
 

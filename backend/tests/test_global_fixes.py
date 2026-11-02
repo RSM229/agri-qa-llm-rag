@@ -39,8 +39,14 @@ class GlobalFixTests(unittest.TestCase):
         for secret in ("", "short", "your-secret-key-change-in-production", "your-super-secret-key-change-in-production"):
             with self.assertRaises(ValueError):
                 Settings(_env_file=None, SECRET_KEY=secret, USE_MYSQL=False)
+        # 2026-10-30 起应用侧统一使用 root，但必须显式开启 MYSQL_ALLOW_ROOT，
+        # 默认配置下仍拒绝 root（避免误配直接放开最小权限）。
         with self.assertRaises(ValueError):
-            Settings(_env_file=None, SECRET_KEY="a" * 48, USE_MYSQL=True, MYSQL_USER="root", MYSQL_PASSWORD="unique-password")
+            Settings(_env_file=None, SECRET_KEY="a" * 48, USE_MYSQL=True, MYSQL_USER="root",
+                     MYSQL_PASSWORD="unique-password", MYSQL_ALLOW_ROOT=False)
+        allowed = Settings(_env_file=None, SECRET_KEY="a" * 48, USE_MYSQL=True, MYSQL_USER="root",
+                           MYSQL_PASSWORD="unique-password", MYSQL_ALLOW_ROOT=True)
+        self.assertEqual(allowed.MYSQL_USER, "root")
         with self.assertRaises(ValueError):
             Settings(_env_file=None, SECRET_KEY="a" * 48, USE_MYSQL=True, MYSQL_USER="business", MYSQL_PASSWORD="root123")
 

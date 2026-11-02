@@ -1,0 +1,19 @@
+{
+  "generated_by": "build_recording_kit.py",
+  "per_dialect": 60,
+  "speakers_per_dialect": 3,
+  "dialects": [
+    "yue"
+  ],
+  "seed": 42,
+  "total": 60,
+  "by_dialect": {
+    "yue": 60
+  },
+  "by_track": {
+    "B_ASK": 27,
+    "A_TERM": 24,
+    "C_NUM": 9
+  },
+  "note": "参考文本由母语者录音后填写,本包不含方言文本"
+}

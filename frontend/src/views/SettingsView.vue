@@ -127,35 +127,6 @@
           <!-- 安全设置 -->
           <div v-if="activeMenu === 'security'" class="settings-section">
             <h3>安全设置</h3>
-            <el-card class="security-card phone-card">
-              <template #header>
-                <div class="card-header">
-                  <span>手机号验证</span>
-                  <el-tag :type="authStore.user?.phone_verified ? 'success' : 'warning'">
-                    {{ authStore.user?.phone_verified ? '已验证' : '未验证' }}
-                  </el-tag>
-                </div>
-              </template>
-              <p class="security-hint">验证手机号后即可使用问答、智能诊断等核心功能。</p>
-              <el-form label-width="100px">
-                <el-form-item label="手机号">
-                  <el-input v-model="phoneForm.phone" placeholder="请输入11位手机号" :disabled="!!authStore.user?.phone_verified" />
-                </el-form-item>
-                <el-form-item label="验证码">
-                  <div class="code-row">
-                    <el-input v-model="phoneForm.code" placeholder="请输入验证码" />
-                    <el-button :disabled="phoneCountdown > 0 || !phoneForm.phone" @click="sendPhoneCode">
-                      {{ phoneCountdown > 0 ? `${phoneCountdown}秒后重发` : '获取验证码' }}
-                    </el-button>
-                  </div>
-                </el-form-item>
-                <el-form-item>
-                  <el-button type="primary" :disabled="!!authStore.user?.phone_verified" @click="verifyPhoneCode">验证并绑定</el-button>
-                  <span v-if="devCode" class="dev-code">开发模式验证码：{{ devCode }}</span>
-                </el-form-item>
-              </el-form>
-            </el-card>
-
             <el-card class="security-card" style="margin-top: 20px;">
               <template #header>
                 <div class="card-header">
@@ -168,7 +139,7 @@
                   <el-input v-model="pwdForm.oldPassword" type="password" show-password placeholder="请输入当前密码" />
                 </el-form-item>
                 <el-form-item label="新密码" prop="newPassword">
-                  <el-input v-model="pwdForm.newPassword" type="password" show-password placeholder="请输入新密码（至少6位）" />
+                  <el-input v-model="pwdForm.newPassword" type="password" show-password placeholder="请输入新密码（至少8个字符）" />
                 </el-form-item>
                 <el-form-item label="确认密码" prop="confirmPassword">
                   <el-input v-model="pwdForm.confirmPassword" type="password" show-password placeholder="请再次输入新密码" />
@@ -249,9 +220,10 @@
 </template>
 
 <script setup lang="ts">
+import { newPasswordError } from '@/utils/password'
 import { ref, reactive, onMounted } from 'vue'
 import { useAuthStore } from '@/stores/auth'
-import { authApi, sessionApi, knowledgeApi } from '@/api'
+import { sessionApi, knowledgeApi } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { User, Setting, ChatDotRound, Bell, Lock, Folder, Download, Document, Refresh, Monitor } from '@element-plus/icons-vue'
 import AppTopbar from '@/components/AppTopbar.vue'
@@ -302,10 +274,6 @@ const commonCrops = [
 const profileFormRef = ref<any>(null)
 const chatFormRef = ref<any>(null)
 const pwdFormRef = ref<any>(null)
-const phoneForm = reactive({ phone: '', code: '' })
-const phoneCountdown = ref(0)
-const devCode = ref('')
-let phoneTimer: ReturnType<typeof setInterval> | undefined
 
 const handleMenuSelect = (key: string) => {
   activeMenu.value = key
@@ -319,7 +287,6 @@ onMounted(async () => {
     profileForm.region = authStore.user.region || ''
     profileForm.crops = authStore.user.crops || []
     profileForm.avatar = authStore.user.avatar || ''
-    phoneForm.phone = authStore.user.phone || ''
   }
 
   // 加载对话设置：纯本地模式下服务商/模型固定为本地 Ollama，不读取历史云端取值
@@ -346,38 +313,6 @@ const saveProfile = async () => {
     ElMessage.success('资料已保存')
   } catch {
     ElMessage.error('保存失败')
-  }
-}
-
-const sendPhoneCode = async () => {
-  try {
-    const result = await authApi.sendPhoneCode(phoneForm.phone)
-    devCode.value = result.dev_code || ''
-    phoneCountdown.value = 60
-    phoneTimer = setInterval(() => {
-      phoneCountdown.value -= 1
-      if (phoneCountdown.value <= 0 && phoneTimer) clearInterval(phoneTimer)
-    }, 1000)
-    ElMessage.success('验证码已发送')
-  } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '验证码发送失败')
-  }
-}
-
-const verifyPhoneCode = async () => {
-  if (!phoneForm.phone || !phoneForm.code) {
-    ElMessage.warning('请输入手机号和验证码')
-    return
-  }
-  try {
-    const result = await authApi.verifyPhoneCode(phoneForm.phone, phoneForm.code)
-    authStore.token = result.access_token
-    localStorage.setItem('token', result.access_token)
-    authStore.user = result.user
-    devCode.value = ''
-    ElMessage.success('手机号验证成功')
-  } catch (error: any) {
-    ElMessage.error(error?.response?.data?.detail || '验证码验证失败')
   }
 }
 
@@ -413,8 +348,8 @@ const changePassword = async () => {
     ElMessage.error('两次密码不一致')
     return
   }
-  if (pwdForm.newPassword.length < 6) {
-    ElMessage.warning('新密码至少6位')
+  if (newPasswordError(pwdForm.newPassword)) {
+    ElMessage.warning(newPasswordError(pwdForm.newPassword))
     return
   }
 
@@ -443,7 +378,7 @@ const handleAvatarChange = (file: any) => {
 const exportMyData = async (format: 'json' | 'markdown' = 'json') => {
   try {
     ElMessage.info('正在准备数据...')
-    const sessions = await sessionApi.list({ limit: 1000 })
+    const sessions = await sessionApi.listAll()
     let allContent = ''
 
     if (format === 'json') {

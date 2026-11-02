@@ -19,6 +19,7 @@
               <el-option label="管理员" value="admin" />
             </el-select>
             <el-button @click="loadUsers"><el-icon><Search /></el-icon> 搜索</el-button>
+            <el-button @click="showInvitationDialog = true">签发注册邀请</el-button>
             <el-button @click="showCreateUserDialog = true" type="primary"><el-icon><Plus /></el-icon> 新增用户</el-button>
           </div>
 
@@ -57,15 +58,15 @@
       <el-tab-pane label="知识审核" name="knowledge">
         <el-card>
           <div class="card-toolbar">
-            <el-select v-model="knowledgeFilters.status" placeholder="审核状态" clearable style="width: 150px">
+            <el-select v-model="knowledgeFilters.status" placeholder="审核状态" clearable style="width: 150px" @change="searchKnowledge">
               <el-option label="待审核" value="draft" />
               <el-option label="已发布" value="published" />
               <el-option label="已归档" value="archived" />
             </el-select>
-            <el-select v-model="knowledgeFilters.category" placeholder="分类" clearable style="width: 150px">
+            <el-select v-model="knowledgeFilters.category" placeholder="分类" clearable style="width: 150px" @change="searchKnowledge">
               <el-option v-for="c in categories.categories" :key="c" :label="c" :value="c" />
             </el-select>
-            <el-button @click="loadKnowledgeForReview"><el-icon><Search /></el-icon> 搜索</el-button>
+            <el-button @click="searchKnowledge"><el-icon><Search /></el-icon> 搜索</el-button>
           </div>
 
           <el-table v-loading="knowledgeLoading" :data="knowledgeList" border stripe style="width: 100%">
@@ -98,7 +99,7 @@
             <el-table-column label="操作" width="250" fixed="right">
               <template #default="scope">
                 <el-button size="small" @click="viewKnowledgeDetail(scope.row)"><el-icon><View /></el-icon></el-button>
-                <el-button size="small" type="primary" v-if="scope.row.status === 'draft'" @click="approveKnowledge(scope.row.id)">审核通过</el-button>
+                <el-button size="small" type="primary" v-if="scope.row.status === 'draft' && authStore.isAdmin" @click="approveKnowledge(scope.row.id)">审核通过</el-button>
                 <el-button size="small" v-if="scope.row.status === 'draft'" @click="rejectKnowledge(scope.row.id)">退回</el-button>
                 <el-button size="small" type="danger" @click="deleteKnowledge(scope.row.id)"><el-icon><Delete /></el-icon></el-button>
               </template>
@@ -268,6 +269,15 @@
     </el-tabs>
 
     <!-- 新增/编辑用户弹窗 -->
+    <el-dialog v-model="showInvitationDialog" title="签发一次性注册邀请" width="500px">
+      <p>邀请码仅可用于下方用户名和邮箱，有效期24小时。请通过可信渠道交给本人。</p>
+      <el-form label-width="100px">
+        <el-form-item label="用户名"><el-input v-model="invitationForm.username" /></el-form-item>
+        <el-form-item label="邮箱（选填）"><el-input v-model="invitationForm.email" /></el-form-item>
+        <el-form-item v-if="issuedInvitation" label="邀请码"><el-input v-model="issuedInvitation" readonly type="password" show-password /></el-form-item>
+      </el-form>
+      <template #footer><el-button @click="showInvitationDialog = false">关闭</el-button><el-button type="primary" :loading="issuingInvitation" @click="issueInvitation">签发邀请码</el-button></template>
+    </el-dialog>
     <el-dialog v-model="showCreateUserDialog" :title="editingUser ? '编辑用户' : '新增用户'" width="500px">
       <el-form :model="userForm" label-width="100px" ref="userFormRef">
         <el-form-item label="用户名" prop="username">
@@ -277,7 +287,7 @@
           <el-input v-model="userForm.email" placeholder="请输入邮箱" />
         </el-form-item>
         <el-form-item label="密码" prop="password" v-if="!editingUser">
-          <el-input v-model="userForm.password" type="password" placeholder="请输入密码（至少6位）" show-password />
+          <el-input v-model="userForm.password" type="password" placeholder="请输入密码（至少8个字符）" show-password />
         </el-form-item>
         <el-form-item label="角色" prop="role">
           <el-select v-model="userForm.role" placeholder="请选择角色" style="width: 100%">
@@ -319,7 +329,7 @@
     <el-dialog v-model="showResetPwdDialog" title="重置用户密码" width="400px">
       <el-form :model="resetPwdForm" label-width="100px" ref="resetPwdFormRef">
         <el-form-item label="新密码" prop="password">
-          <el-input v-model="resetPwdForm.password" type="password" placeholder="请输入新密码（至少6位）" show-password />
+          <el-input v-model="resetPwdForm.password" type="password" placeholder="请输入新密码（至少8个字符）" show-password />
         </el-form-item>
         <el-form-item label="确认密码" prop="confirmPassword">
           <el-input v-model="resetPwdForm.confirmPassword" type="password" placeholder="请再次输入" show-password />
@@ -374,6 +384,8 @@
         </el-form-item>
         <el-form-item label="生成案例">
           <el-switch v-model="reviewForm.create_case" />
+          <el-input v-if="reviewForm.create_case" v-model="reviewForm.public_question" placeholder="脱敏后的公开问题"/>
+          <el-checkbox v-if="reviewForm.create_case" v-model="reviewForm.publication_confirmed">已确认公开授权及内容脱敏（不公开原始图片和症状）</el-checkbox>
           <span style="margin-left: 8px; color: #999; font-size: 12px;">审核通过后沉淀为案例库条目</span>
         </el-form-item>
       </el-form>
@@ -412,9 +424,12 @@
 </template>
 
 <script setup lang="ts">
+import { newPasswordError } from '@/utils/password'
 import { ref, reactive, onMounted } from 'vue'
 import { authApi, knowledgeApi, adminApi, caseApi, feedbackApi } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import DOMPurify from 'dompurify'
+import { useAuthStore } from '@/stores/auth'
 import {
   Search, Plus, Edit, Delete, Lock, View, Refresh,
   User, Reading, Check, DataBoard,
@@ -423,6 +438,7 @@ import {
 import AppTopbar from '@/components/AppTopbar.vue'
 import StatsCharts from '@/components/StatsCharts.vue'
 
+const authStore = useAuthStore()
 const activeTab = ref('users')
 
 // 系统监控统计
@@ -436,6 +452,21 @@ const usersTotal = ref(0)
 const userPage = ref(1)
 const pageSize = 20
 const userFilters = reactive({ keyword: '', role: '' })
+const showInvitationDialog = ref(false)
+const invitationForm = reactive({ username: '', email: '' })
+const issuedInvitation = ref('')
+const issuingInvitation = ref(false)
+const issueInvitation = async () => {
+  if (!invitationForm.username.trim()) return ElMessage.warning('请填写用户名')
+  issuedInvitation.value = ''
+  issuingInvitation.value = true
+  try {
+    const result = await authApi.issueInvitation({ username: invitationForm.username, email: invitationForm.email || undefined })
+    issuedInvitation.value = result.invitation_code
+    ElMessage.success('邀请码已签发，请妥善转交')
+  } catch { /* API interceptor displays the error. */ } finally { issuingInvitation.value = false }
+}
+
 const showCreateUserDialog = ref(false)
 const editingUser = ref<any>(null)
 const submittingUser = ref(false)
@@ -478,7 +509,7 @@ const pendingDiagnoses = ref<any[]>([])
 const showReviewDialog = ref(false)
 const reviewingCase = ref<any>(null)
 const reviewSubmitting = ref(false)
-const reviewForm = reactive({ final_diagnosis: '', treatment_advice: '', prevention_advice: '', expert_notes: '', create_case: true })
+const reviewForm = reactive({ final_diagnosis: '', treatment_advice: '', prevention_advice: '', expert_notes: '', create_case: false, public_question: '', publication_confirmed: false })
 
 // 知识来源
 const sourcesLoading = ref(false)
@@ -567,13 +598,19 @@ const submitUser = async () => {
     return
   }
 
+  if (!editingUser.value && newPasswordError(userForm.password)) {
+    ElMessage.warning(newPasswordError(userForm.password))
+    return
+  }
   submittingUser.value = true
   try {
     if (editingUser.value) {
       await authApi.updateUser(userForm.id, { role: userForm.role, region: userForm.region })
       ElMessage.success('更新成功')
     } else {
-      await authApi.register({ username: userForm.username, password: userForm.password, email: userForm.email })
+      const invitation = await authApi.issueInvitation({ username: userForm.username, email: userForm.email || undefined })
+      const created = await authApi.register({ username: userForm.username, password: userForm.password, email: userForm.email || undefined, invitation_code: invitation.invitation_code })
+      await authApi.updateUser(created.id, { role: userForm.role, region: userForm.region })
       ElMessage.success('创建成功')
     }
     showCreateUserDialog.value = false
@@ -605,6 +642,10 @@ const confirmResetPwd = async () => {
   }
   if (resetPwdForm.password !== resetPwdForm.confirmPassword) {
     ElMessage.error('两次密码不一致')
+    return
+  }
+  if (newPasswordError(resetPwdForm.password)) {
+    ElMessage.warning(newPasswordError(resetPwdForm.password))
     return
   }
   resettingPwd.value = true
@@ -639,6 +680,12 @@ const loadKnowledgeForReview = async () => {
   }
 }
 
+const searchKnowledge = () => {
+  // B7-12：筛选/搜索条件变化时先回到第一页，避免沿用旧页码导致空页被误判为「无匹配」。
+  knowledgePage.value = 1
+  loadKnowledgeForReview()
+}
+
 const handleKnowledgePageChange = (p: number) => {
   knowledgePage.value = p
   loadKnowledgeForReview()
@@ -651,7 +698,7 @@ const viewKnowledgeDetail = (k: any) => {
 
 const approveKnowledge = async (id: string) => {
   try {
-    await knowledgeApi.update(id, { status: 'published' })
+    await knowledgeApi.update(id, { status: 'published', expected_version: knowledgeList.value.find(k => k.id === id)!.version })
     ElMessage.success('已通过审核')
     loadKnowledgeForReview()
   } catch {
@@ -661,7 +708,7 @@ const approveKnowledge = async (id: string) => {
 
 const rejectKnowledge = async (id: string) => {
   try {
-    await knowledgeApi.update(id, { status: 'draft' })
+    await knowledgeApi.update(id, { status: 'draft', expected_version: knowledgeList.value.find(k => k.id === id)!.version })
     ElMessage.success('已退回')
     loadKnowledgeForReview()
   } catch {
@@ -690,7 +737,7 @@ const loadSystemStats = async () => {
   try {
     const health = await authApi.healthCheck()
     systemStats.value = [
-      { label: '数据库', value: health.mysql ? 'MySQL 连接正常' : 'SQLite 模式', icon: DataBoard, iconClass: 'icon-db' },
+      { label: '数据库', value: !health.database_available ? '数据库连接异常' : health.mysql ? 'MySQL 连接正常' : 'SQLite 模式', icon: DataBoard, iconClass: 'icon-db' },
       { label: '用户总数', value: stats.users ?? '-', icon: User, iconClass: 'icon-user' },
       { label: '知识条目', value: stats.knowledge ?? '-', icon: Reading, iconClass: 'icon-knowledge' },
       { label: '诊断记录', value: stats.diagnosis ?? '-', icon: Check, iconClass: 'icon-health' },
@@ -737,7 +784,11 @@ const submitFeedback = async () => {
   if (!activeFeedback.value) return
   feedbackSubmitting.value = true
   try {
-    await feedbackApi.update(activeFeedback.value.id, feedbackForm)
+    // B7-6：携带打开弹窗时的版本号，多人基于旧页面处理时后端返回 409。
+    await feedbackApi.update(activeFeedback.value.id, {
+      ...feedbackForm,
+      expected_version: activeFeedback.value.version,
+    })
     ElMessage.success('反馈处理结果已保存')
     showFeedbackDialog.value = false
     await loadFeedback()
@@ -766,7 +817,9 @@ const openReview = (row: any) => {
   reviewForm.treatment_advice = row.treatment_advice || ''
   reviewForm.prevention_advice = row.prevention_advice || ''
   reviewForm.expert_notes = ''
-  reviewForm.create_case = true
+  reviewForm.create_case = false
+  reviewForm.public_question = ''
+  reviewForm.publication_confirmed = false
   showReviewDialog.value = true
 }
 
@@ -777,8 +830,8 @@ const submitReview = async () => {
   }
   reviewSubmitting.value = true
   try {
-    await caseApi.review(reviewingCase.value.id, { ...reviewForm })
-    ElMessage.success('审核完成，已生成案例')
+    await caseApi.review(reviewingCase.value.id, { ...reviewForm, expected_version: reviewingCase.value.version })
+    ElMessage.success('审核完成')
     showReviewDialog.value = false
     loadPendingDiagnoses()
   } catch {
@@ -856,9 +909,17 @@ const loadAIServiceStatus = async () => {
 const rebuildVectorIndex = async () => {
   try {
     await ElMessageBox.confirm('重建向量索引可能需要几分钟，期间检索功能不可用。确定继续？', '确认', { type: 'warning' })
-    await knowledgeApi.rebuildIndex()
-    ElMessage.success('索引重建完成')
-  } catch {
+    const res: any = await knowledgeApi.rebuildIndex()
+    // B7-8：区分「保持旧索引（warning）」与「真正重建完成」，不再一律报成功。
+    if (res && res.warning) {
+      ElMessage.warning(res.warning)
+    } else if (res && res.forced === false) {
+      ElMessage.warning('未执行重建，已保持现有索引')
+    } else {
+      ElMessage.success(`索引重建完成（${res?.indexed_count ?? 0} 块）`)
+    }
+  } catch (e: any) {
+    if (e === 'cancel' || e === 'close') return
     ElMessage.error('重建失败')
   }
 }
@@ -916,7 +977,10 @@ const getLogLevelType = (level: string) => {
 }
 
 const formatContent = (content: string) => {
-  return content
+  // B7-1：先净化再套用加粗/段落格式。管理员详情正文由专家写入，
+  // 未净化直接 v-html 会在管理员上下文执行脚本；此处统一走 DOMPurify。
+  const safe = DOMPurify.sanitize(content || '', { USE_PROFILES: { html: true } })
+  return safe
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\n\n/g, '</p><p>')
     .replace(/\n/g, '<br>')

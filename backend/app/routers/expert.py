@@ -17,9 +17,9 @@ router = APIRouter(prefix="/api/expert", tags=["expert"])
 class ReviewRequest(BaseModel):
     expected_version: int = Field(ge=1)
     final_diagnosis: str = Field(min_length=1, max_length=12000)
-    treatment_advice: Optional[str] = ""
-    prevention_advice: Optional[str] = ""
-    expert_notes: Optional[str] = ""
+    treatment_advice: Optional[str] = Field("", max_length=12000)
+    prevention_advice: Optional[str] = Field("", max_length=12000)
+    expert_notes: Optional[str] = Field("", max_length=12000)
     create_case: bool = False
     public_question: str = Field("", max_length=6000)
     publication_confirmed: bool = False
@@ -200,7 +200,7 @@ def review_diagnosis(
         case.expert_diagnosis = case.final_result = request.final_diagnosis
         case.treatment_result = request.treatment_advice
         case.status = "published" if request.create_case else "draft"
-    StorageService(db).db.info['diagnosis_transaction'] = True
+    db.info['diagnosis_transaction'] = True
     try:
         StorageService(db).add_message(diagnosis.session_id, "assistant",
             f"专家已复核本诊断（版本 {diagnosis.version}），此前 AI 报告请以本次复核为准。\n"

@@ -325,6 +325,10 @@ def _send_message(
     messages = storage.get_messages(message.session_id, limit=settings.CHAT_HISTORY_LIMIT,
                                     through_sequence=current_message.sequence)
     message_history = _history_for_current_turn(messages, current_message)
+    from app.services.continuous_learning import personal_context
+    memory = personal_context(db, current_user['id'])
+    if memory:
+        message_history.insert(max(0, len(message_history) - 1), {'role': 'user', 'content': memory})
     db.close()  # History is now plain data; release the connection before inference.
 
     # RAG 检索
@@ -418,6 +422,10 @@ async def _stream_message(
         messages = storage.get_messages(request.session_id, limit=settings.CHAT_HISTORY_LIMIT,
                                         through_sequence=current_message.sequence)
         history = _history_for_current_turn(messages, current_message)
+        from app.services.continuous_learning import personal_context
+        memory = personal_context(db, current_user['id'])
+        if memory:
+            history.insert(max(0, len(history) - 1), {'role': 'user', 'content': memory})
         db.close()
         prompt, docs, refs = _rag_retrieve(request.content) if request.use_rag else (None, [], [])
         return history, prompt, docs, refs
@@ -563,6 +571,7 @@ def vision_analysis(
     confidence = 0.0
 
     citations = []
+    vision_docs = []
 
     # 2) 云端视觉模型（仅当显式允许云端 API 时才走；纯本地模式下跳过）
     if cloud_allowed() and settings.DASHSCOPE_API_KEY:
@@ -578,7 +587,7 @@ def vision_analysis(
         try:
             from app.services.ai.image_diagnosis import (
                 diagnose_image_integrated,
-                summarize_integrated,
+                image_confirmation,
             )
             diagnosis = diagnose_image_integrated(request.image_base64)
             if diagnosis.get("success"):
@@ -604,19 +613,21 @@ def vision_analysis(
                     "overlay_image": diagnosis.get("overlay_image", ""),
                     "regions": diagnosis.get("regions", []),
                 }
-                rag_prompt, _, citations = _rag_retrieve(f"{crop} {disease} 症状 防治", crop=crop)
-                prompt_text = (
-                    f"用户上传了一张作物图片。本地深度集成视觉模型(YOLO检测+MobileNetV3分类)识别结果："
-                    f"{summarize_integrated(diagnosis)}。"
-                    "请结合农业知识库，给出初步判断、主要依据、防治建议与预防措施，"
-                    "并说明该结果仅为辅助参考。控制在 300 字以内。"
-                )
-                # 说明文本同样由本地模型生成（此前硬编码走 DeepSeek，本地模式下必须换掉）
-                try:
-                    result = get_provider().chat([{"role": "user", "content": prompt_text}], system_prompt=rag_prompt or build_rag_system_prompt([]))
-                except Exception as e:
-                    logger.warning("本地视觉说明文本生成失败，回退通用话术: %s", e)
-                    result = ""
+                confirmation = image_confirmation(diagnosis, quality)
+                image_analysis.update(confirmation)
+                result = confirmation['message']
+                # The closed-set classifier has no validated unknown-plant detector.
+                # Keep its candidates for review; do not turn them into a diagnosis
+                # or retrieve pesticide guidance before the plant is confirmed.
+                crop = disease = ''
+                confidence = 0.0
+                image_analysis['candidate_crop'] = image_analysis.pop('crop')
+                image_analysis['candidate_disease'] = image_analysis.pop('disease')
+                image_analysis['candidate_confidence'] = image_analysis.pop('confidence')
+                image_analysis['confidence_level'] = ''
+                image_analysis['overlay_image'] = ''
+                image_analysis['regions'] = []
+                image_analysis['top_k'] = []
         except Exception as e:
             logger.warning("本地图像分类（YOLO+MobileNetV3）失败，回退通用话术: %s", e)
 
@@ -648,6 +659,10 @@ def vision_analysis(
                     "我已收到您发送的图片。由于图片识别服务暂未配置，无法直接分析图片内容。"
                     "请您描述一下图片中的作物、叶片或果实情况，我会为您提供病虫害诊断和防治建议。"
                 )
+
+    # 用药数值护栏：图片说明若给出剂量，必须能在检索资料中找到同产品/同数值/同用途依据，
+    # 否则统一替换为「依据不足」话术；结构化诊断仍保留在 image_analysis 中，不丢失识别结论。
+    result = check_dose_answer(request.prompt, result, vision_docs)
 
     metadata = {
         "image_analysis": image_analysis,
@@ -977,9 +992,16 @@ def _start_diagnosis(
     if request.images:
         try:
             from app.services.ai.local_image import classify_image
+            from app.services.ai.image_diagnosis import image_confirmation
             summaries = []
             for index, image in enumerate(resolved_images):
-                cls = classify_image(image)
+                try:
+                    cls = classify_image(image)
+                    if cls.get('success'):
+                        cls = image_confirmation(cls, cls.get('quality') or {})
+                except Exception:
+                    logger.exception("问诊图片%s分析失败", index + 1)
+                    cls = {"success": False, "error": "图片分析失败，不能据此作出判断"}
                 summaries.append(f"图片{index + 1}: {json.dumps(cls, ensure_ascii=False)}")
             image_analysis_text = "\n".join(summaries)
         except Exception as e:
@@ -1029,10 +1051,10 @@ def _start_diagnosis(
         candidate_diseases=candidates,
     )
 
-    generated = bool(diagnosis_result)
+    generated = bool(diagnosis_result and diagnosis_result.strip())
     final_status = "completed" if generated else "failed"
     confidence = float(assessment["confidence"]) if assessment.get("confidence") is not None else 0.0
-    if not diagnosis_result:
+    if not generated:
         if candidates:
             diagnosis_result = (
                 f"初步判断：{candidates[0]['name']}\n可信度：{confidence:.0%}\n\n"
@@ -1239,10 +1261,10 @@ def _continue_diagnosis(diagnosis_id, request, current_user, db):
         retrieved_docs=retrieved_docs,
         candidate_diseases=candidates,
     ) if sufficient else "现有信息不足，暂时无法确定具体病虫害。建议补充清晰图片和关键症状，或咨询当地农技人员进行人工复核。"
-    generated = bool(result)
+    generated = bool(result and result.strip())
     final_status = "completed" if sufficient and generated else ("failed" if sufficient else "inconclusive")
     confidence = float(assessment["confidence"]) if assessment.get("confidence") is not None else 0.0
-    if not result:
+    if not generated:
         if candidates:
             result = f"综合诊断：{candidates[0]['name']}\n可信度：{confidence:.0%}\n\n建议结合田间实际进一步确认。"
         else:
@@ -1250,6 +1272,15 @@ def _continue_diagnosis(diagnosis_id, request, current_user, db):
 
     # 拆分「诊断结论 / 治疗方案 / 预防建议」（拆不出则整段回退）
     sections = split_diagnosis_sections(result)
+
+    # 用药数值护栏：只校验「治疗方案」段，避免误伤诊断结论；
+    # 只有当该段确实含无依据剂量被替换时，才重建整段文本。
+    guarded_treatment = check_dose_answer(query, sections["treatment_advice"], retrieved_docs)
+    if guarded_treatment != sections["treatment_advice"]:
+        sections["treatment_advice"] = guarded_treatment
+        result = "\n\n".join(x for x in (
+            sections["final_diagnosis"], sections["treatment_advice"],
+            sections["prevention_advice"]) if x)
     db.info['diagnosis_transaction'] = True
     saved = storage.update_unreviewed_diagnosis(
         diagnosis_id,
@@ -1321,5 +1352,6 @@ def get_diagnosis(
         "prevention_advice": diagnosis.prevention_advice,
         "status": diagnosis.status,
         "expert_reviewed": diagnosis.expert_reviewed,
-        "created_at": to_iso(diagnosis.created_at)
+        "created_at": to_iso(diagnosis.created_at),
+        "updated_at": to_iso(diagnosis.updated_at),
     }

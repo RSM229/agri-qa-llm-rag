@@ -76,20 +76,13 @@ class PaginationConstraintTests(unittest.TestCase):
                 ge, _ = _bounds(_param(getattr(module, name), "skip"))
                 self.assertEqual(ge, 0, f"{name} 的 skip 不应允许负数")
 
-    def test_messages_limit_allows_full_history(self):
-        """限 0 表示全部消息，前端依赖该语义，不能被改成 ge=1。"""
+    def test_messages_limit_is_bounded(self):
+        """单次读取必须有硬上限，防止一次拉全表；前端靠 before_sequence 翻页（Web 传 500、小程序传 100），
+        已不再使用「limit=0 表示全部」的语义，故下限应为 1、默认值取上限。"""
         limit = _param(sessions.get_messages, "limit")
         ge, le = _bounds(limit)
-        self.assertEqual(limit.default, 0)
-        self.assertEqual(ge, 0)
-        self.assertEqual(le, 500)
-
-    def test_messages_limit_allows_full_history(self):
-        """限 0 表示全部消息，前端依赖该语义，不能被改成 ge=1。"""
-        limit = _param(sessions.get_messages, "limit")
-        ge, le = _bounds(limit)
-        self.assertEqual(limit.default, 0)
-        self.assertEqual(ge, 0)
+        self.assertEqual(limit.default, le, "默认值应取上限，避免未传参时静默截断")
+        self.assertEqual(ge, 1, "limit 不应允许 0（无「全部」语义）")
         self.assertEqual(le, 500)
 
 

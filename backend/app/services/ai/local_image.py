@@ -6,12 +6,15 @@
 
 依赖(可选): torch, torchvision, pillow, numpy。未安装时优雅降级。
 """
+from app.services.ai.image_worker import bounded_image_inference
+
 import base64
 import io
 import json
 import logging
 import os
 import threading
+from functools import wraps
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -38,6 +41,15 @@ _BRIGHT_THRESHOLD = 220.0     # 平均亮度,越高越过曝
 _MIN_SIDE = 100               # 最短边像素
 
 _model_lock = threading.Lock()
+_inference_lock = threading.RLock()
+
+
+def _isolated_inference(function):
+    @wraps(function)
+    def run(*args, **kwargs):
+        with _inference_lock:
+            return function(*args, **kwargs)
+    return run
 _cached_model = None
 _cached_labels: Optional[List[str]] = None
 _cached_transform = None
@@ -140,6 +152,8 @@ def _load_model():
         return _cached_model, _cached_labels, _cached_transform
 
 
+@_isolated_inference
+@bounded_image_inference
 def classify_pil_image(img: "Image.Image", top_k: int = 3) -> Dict[str, Any]:
     """本地模型识别 PIL RGB 图片。返回 {success, crop, disease, confidence, top_k}。"""
     result: Dict[str, Any] = {"success": False, "top_k": []}
@@ -188,6 +202,7 @@ def classify_pil_image(img: "Image.Image", top_k: int = 3) -> Dict[str, Any]:
     return result
 
 
+@bounded_image_inference
 def classify_image(image_base64: str, top_k: int = 3) -> Dict[str, Any]:
     """本地模型识别病虫害。返回 {success, crop, disease, confidence, top_k, quality}。"""
     quality = check_image_quality(image_base64)
@@ -203,6 +218,35 @@ def classify_image(image_base64: str, top_k: int = 3) -> Dict[str, Any]:
     return result
 
 
+def attention_crop_geometry(size):
+    """Exact inverse geometry for torchvision Resize(256), CenterCrop(224)."""
+    width, height = size
+    resized = (int(256 * width / height), 256) if width >= height else (256, int(256 * height / width))
+    left, top = round((resized[0] - 224) / 2), round((resized[1] - 224) / 2)
+    return resized, left, top
+
+
+def attention_box_to_original(size, grid_size, box):
+    (rw, rh), left, top = attention_crop_geometry(size)
+    width, height = size
+    gw, gh = grid_size
+    x1, y1, x2, y2 = box
+    return (max(0, round((left + x1 * 224 / gw) * width / rw)),
+            max(0, round((top + y1 * 224 / gh) * height / rh)),
+            min(width, round((left + x2 * 224 / gw) * width / rw)),
+            min(height, round((top + y2 * 224 / gh) * height / rh)))
+
+
+def attention_map_to_original(size, cam):
+    width, height = size
+    x1, y1, x2, y2 = attention_box_to_original(size, (1, 1), (0, 0, 1, 1))
+    result = np.zeros((height, width), dtype=np.float32)
+    result[y1:y2, x1:x2] = np.asarray(Image.fromarray(cam).resize((x2 - x1, y2 - y1), Image.BILINEAR))
+    return result
+
+
+@_isolated_inference
+@bounded_image_inference
 def localize_disease_regions(
     img: "Image.Image",
     quantile: float = 0.6,
@@ -302,11 +346,8 @@ def localize_disease_regions(
                 continue
             mean_cam = float(cam_np[ys, xs].mean())
             # 坐标映射回原图
-            iw, ih = img.size
-            x1 = int(xmin / W * iw)
-            x2 = int((xmax + 1) / W * iw)
-            y1 = int(ymin / H * ih)
-            y2 = int((ymax + 1) / H * ih)
+            x1, y1, x2, y2 = attention_box_to_original(
+                img.size, (W, H), (xmin, ymin, xmax + 1, ymax + 1))
             boxes.append({
                 "x1": x1,
                 "y1": y1,
@@ -324,7 +365,7 @@ def localize_disease_regions(
         result["count"] = len(boxes)
         result["success"] = True
         # 顺带产出可视化叠加图（热力图矩阵上面已经算好，这里只是渲染，不额外跑推理）
-        result["heatmap_image"] = render_attention_overlay(img, cam_np, boxes)
+        result["heatmap_image"] = render_attention_overlay(img, attention_map_to_original(img.size, cam_np), boxes)
     except ImportError:
         result["error"] = "未安装 torch/torchvision/scipy，无法使用注意力定位"
     except FileNotFoundError:

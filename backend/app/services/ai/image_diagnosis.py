@@ -6,6 +6,8 @@
   3. 未检测到区域: 用 MobileNetV3 对全局图分类
   4. 返回统一诊断结果 (含检测框坐标, 供前端展示)
 """
+from app.services.ai.image_worker import bounded_image_inference
+
 import base64
 import io
 import logging
@@ -32,6 +34,23 @@ _REGION_PADDING = 0.1
 
 # 主诊断的置信度下限: 低于它即使有 YOLO 框也退回全局分类
 _MIN_REGION_CONF = 0.30
+
+
+def image_confirmation(result: Dict[str, Any], quality: Dict[str, Any]) -> Dict[str, str]:
+    """Closed-set scores cannot establish that an arbitrary photo is in scope."""
+    if not quality.get('passed'):
+        status = 'needs_better_image'
+        message = '图片质量不足，暂无法可靠识别。请在自然光下拍摄清晰的植物全株和受损部位近照。'
+    elif float(result.get('confidence', 0) or 0) < 0.5:
+        status = 'needs_confirmation'
+        message = '当前图片的候选识别分数较低，暂无法可靠确认植物种类和病虫害。'
+    else:
+        status = 'needs_confirmation'
+        message = '已完成图片分析，但暂无法仅凭图片可靠确认植物种类和病虫害。'
+    message += ('本地模型只覆盖部分作物病虫害，高分也不能证明陌生植物在支持范围内。'
+                '请补充植物或作物名称（不知道可说明）、受损部位、症状及发生时间；'
+                '若只是想识别植物，请说明“识别植物种类”。确认前请勿仅凭图像候选结果用药。')
+    return {'recognition_status': status, 'scope_status': 'unverified', 'message': message}
 
 
 def _decode_image(image_base64: str):
@@ -62,6 +81,7 @@ def _crop_region(img, box: Dict[str, Any]) -> "Image.Image":
     ))
 
 
+@bounded_image_inference
 def diagnose_image_integrated(image_base64: str, top_k: int = 3) -> Dict[str, Any]:
     """深度集成诊断入口。
 

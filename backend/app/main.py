@@ -15,7 +15,7 @@ from app.database import engine
 from app.models import db_models
 from app.routers import (
     auth, sessions, chat, knowledge, files,
-    feedback, favorites, expert, cases, admin,
+    feedback, favorites, expert, cases, admin, learning,
 )
 from app.config import settings
 from app.services.inference_guard import InferenceGuardMiddleware
@@ -163,6 +163,7 @@ app.include_router(chat.router)
 app.include_router(knowledge.router)
 app.include_router(files.router)
 app.include_router(feedback.router)
+app.include_router(learning.router)
 app.include_router(favorites.router)
 app.include_router(expert.router)
 app.include_router(cases.router)

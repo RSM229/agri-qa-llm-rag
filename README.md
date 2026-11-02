@@ -70,8 +70,9 @@ AI赋农面向农业生产场景，提供病虫害知识检索、文字问答、
     USE_MYSQL=true
     MYSQL_HOST=mysql
     MYSQL_PORT=3306
-    MYSQL_USER=ai_user
+    MYSQL_USER=root
     MYSQL_PASSWORD=请设置强密码
+    MYSQL_ALLOW_ROOT=true
     SECRET_KEY=请设置随机密钥
     LOCAL_ONLY=true
     ALLOW_CLOUD_API=false

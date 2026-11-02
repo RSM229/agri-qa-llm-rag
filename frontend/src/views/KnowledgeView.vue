@@ -6,6 +6,7 @@
         <div>
           <h1><el-icon><Reading /></el-icon> 农业知识库</h1>
           <p>专业的农业病虫害知识库，支持分类浏览、搜索和管理</p>
+          <p v-if="authStore.isExpert">新增和修改的已发布知识需由管理员重建后用于问答；撤回、删除及旧版本会停止用于新的检索。</p>
         </div>
         <el-button v-if="authStore.isExpert" type="primary" @click="showCreateDialog = true">
           <el-icon><Plus /></el-icon> 新增知识
@@ -145,7 +146,7 @@
         </div>
         <div class="detail-info">
           <p><strong>来源：</strong>{{ detailKnowledge.source || '未知' }}</p>
-          <p v-if="detailKnowledge.source_url"><strong>链接：</strong><a :href="detailKnowledge.source_url" target="_blank">{{ detailKnowledge.source_url }}</a></p>
+          <p v-if="safeSourceUrl(detailKnowledge.source_url)"><strong>链接：</strong><a :href="safeSourceUrl(detailKnowledge.source_url)" target="_blank" rel="noopener noreferrer">{{ detailKnowledge.source_url }}</a></p>
           <p><strong>作者：</strong>{{ detailKnowledge.author || '未知' }}</p>
           <p><strong>版本：</strong>v{{ detailKnowledge.version }}</p>
           <p><strong>更新时间：</strong>{{ formatDate(detailKnowledge.updated_at) }}</p>
@@ -349,7 +350,7 @@ const restoreVersion = async (version: any) => {
   if (!detailKnowledge.value) return
   try {
     await ElMessageBox.confirm(`确定恢复到 v${version.version} 吗？当前内容会自动保存为新版本。`, '恢复版本', { type: 'warning' })
-    const restored = await knowledgeApi.restoreVersion(detailKnowledge.value.id, version.id)
+    const restored = await knowledgeApi.restoreVersion(detailKnowledge.value.id, version.id, detailKnowledge.value.version)
     detailKnowledge.value = restored
     knowledgeVersions.value = await knowledgeApi.versions(restored.id)
     await loadKnowledge()
@@ -392,11 +393,11 @@ const submitKnowledge = async () => {
   submitting.value = true
   try {
     if (editingKnowledge.value) {
-      await knowledgeApi.update(knowledgeForm.id, knowledgeForm)
-      ElMessage.success('更新成功')
+      await knowledgeApi.update(knowledgeForm.id, { ...knowledgeForm, expected_version: editingKnowledge.value.version })
+      ElMessage.success('更新成功，已发布内容需管理员重建后用于问答')
     } else {
       await knowledgeApi.create(knowledgeForm)
-      ElMessage.success('创建成功')
+      ElMessage.success('创建成功，已发布内容需管理员重建后用于问答')
     }
     showCreateDialog.value = false
     resetForm()
@@ -438,7 +439,7 @@ const doImport = async () => {
     try {
       const file = importFileList.value[0]
       const res = await knowledgeApi.importJson(file)
-      ElMessage.success(`导入完成: 成功 ${res.result.successful}, 失败 ${res.result.failed}`)
+      ElMessage[res.result.failed ? 'warning' : 'success'](`保存完成: 成功 ${res.result.successful}, 失败 ${res.result.failed}；已发布内容待管理员重建后用于问答`)
       showImportDialog.value = false
       importFileList.value = []
       loadKnowledge()
@@ -456,7 +457,7 @@ const doImport = async () => {
     importing.value = true
     try {
       const res = await knowledgeApi.bulkImport(importForm)
-      ElMessage.success(`导入完成: 成功 ${res.result.successful}, 失败 ${res.result.failed}`)
+      ElMessage[res.result.failed ? 'warning' : 'success'](`保存完成: 成功 ${res.result.successful}, 失败 ${res.result.failed}；已发布内容待管理员重建后用于问答`)
       showImportDialog.value = false
       loadKnowledge()
     } catch (error) {
@@ -507,6 +508,17 @@ const contentPreview = (content: string) => {
   const document = new DOMParser().parseFromString(formatContent(readable), 'text/html')
   const text = (document.body.textContent || '').replace(/\s+/g, ' ').trim()
   return text.length > 120 ? `${text.slice(0, 120)}...` : text
+}
+
+// B7-2：来源链接只放行 http/https，其余协议（javascript:/data: 等）一律不渲染为可点链接。
+const safeSourceUrl = (url?: string) => {
+  if (!url) return ''
+  try {
+    const parsed = new URL(url)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? url : ''
+  } catch {
+    return ''
+  }
 }
 </script>
 

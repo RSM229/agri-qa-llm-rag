@@ -29,7 +29,7 @@ class FeedbackCreate(BaseModel):
 
 class FeedbackUpdate(BaseModel):
     status: Optional[str] = None
-    reply: Optional[str] = Field(default="", max_length=5000)
+    reply: Optional[str] = Field(default=None, max_length=5000)
     # B7-6：可选乐观锁，携带旧版本号时若已被他人处理则返回 409。
     expected_version: Optional[int] = Field(default=None, ge=1)
 
@@ -45,6 +45,8 @@ def _to_response(feedback) -> dict:
         "comment": feedback.comment,
         "status": feedback.status or "submitted",
         "reply": feedback.reply or "",
+        "version": feedback.version or 1,
+        "history": (feedback.meta or {}).get("history", []),
         "created_at": to_iso(feedback.created_at),
         "updated_at": to_iso(feedback.updated_at),
     }
@@ -136,13 +138,36 @@ def feedback_stats(db: Annotated[Session, Depends(get_db)]):
 def update_feedback(
     feedback_id: str,
     request: FeedbackUpdate,
+    current_user: Annotated[dict, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
-    if request.status not in {"submitted", "reviewing", "resolved"}:
-        raise HTTPException(status_code=400, detail="无效的反馈状态")
-    updated = StorageService(db).update_feedback(
-        feedback_id, status=request.status, reply=request.reply or ""
+    storage = StorageService(db)
+    feedback = storage.get_feedback(feedback_id)
+    if not feedback:
+        raise HTTPException(status_code=404, detail="反馈不存在")
+
+    # B7-6：乐观锁，防止多人基于旧页面互相覆盖。
+    if request.expected_version is not None and feedback.version != request.expected_version:
+        raise HTTPException(status_code=409, detail="反馈已被其他人处理，请刷新后重试")
+
+    # B7-6：状态转换矩阵校验。
+    if request.status is not None:
+        if request.status not in FEEDBACK_STATUSES:
+            raise HTTPException(status_code=400, detail="无效的反馈状态")
+        current_status = feedback.status or "submitted"
+        if request.status != current_status and request.status not in _ALLOWED_TRANSITIONS.get(current_status, set()):
+            raise HTTPException(
+                status_code=400,
+                detail=f"不允许从 {current_status} 转换到 {request.status}",
+            )
+
+    updated = storage.update_feedback(
+        feedback_id,
+        expected_version=feedback.version,
+        changed_by=current_user["id"],
+        status=request.status,
+        reply=request.reply,
     )
     if not updated:
-        raise HTTPException(status_code=404, detail="反馈不存在")
+        raise HTTPException(status_code=409, detail="反馈已被其他人处理，请刷新后重试")
     return {"success": True, "feedback": _to_response(updated)}

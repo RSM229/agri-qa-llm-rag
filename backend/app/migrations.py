@@ -123,6 +123,24 @@ def upgrade():
             with engine.begin() as connection:
                 connection.execute(text("INSERT INTO schema_migrations(version) VALUES ('006_registration_invitations')"))
 
+        if "007_feedback_audit" not in applied:
+            # B7-6：反馈乐观锁版本号 + 处理审计历史。
+            columns = {c["name"] for c in inspect(engine).get_columns("feedback")}
+            with engine.begin() as connection:
+                for name, kind in {"version": "INTEGER NOT NULL DEFAULT 1",
+                                   "metadata": "JSON"}.items():
+                    if name not in columns:
+                        connection.execute(text(f"ALTER TABLE feedback ADD COLUMN {name} {kind}"))
+                # 历史行补齐版本号，保证乐观锁可比较。
+                connection.execute(text("UPDATE feedback SET version = 1 WHERE version IS NULL"))
+                connection.execute(text("INSERT INTO schema_migrations(version) VALUES ('007_feedback_audit')"))
+
+
+        if '008_continuous_learning' not in applied:
+            db_models.LearningSample.__table__.create(engine, checkfirst=True)
+            with engine.begin() as connection:
+                connection.execute(text("INSERT INTO schema_migrations(version) VALUES ('008_continuous_learning')"))
+
 
 if __name__ == "__main__":
     upgrade()

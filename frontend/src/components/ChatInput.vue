@@ -54,7 +54,9 @@
             <el-dropdown-menu>
               <el-dropdown-item command="zh-CN">普通话</el-dropdown-item>
               <el-dropdown-item command="yue">粤语</el-dropdown-item>
-              <el-dropdown-item command="hakka">客家话</el-dropdown-item>
+              <!-- 客家话：2026-10-28 起暂停对外露出（真实语料 0 条，识别质量不可用）。
+                   后端仍支持 dialect=hakka，恢复只需取消下面这行注释。 -->
+              <!-- <el-dropdown-item command="hakka">客家话</el-dropdown-item> -->
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -171,6 +173,10 @@ const handleSend = async () => {
 
   // 如果有图片，先上传并分析
   if (previewImages.value.length > 0) {
+    // 用户已输入文字时以输入内容为提示词，否则用默认提示；否则输入的文字会被静默丢弃
+    const prompt = content || '请分析这张农作物图片'
+    // 立刻清空输入框：视觉识别要等几十秒，期间留着已发出的文字容易让用户重复发送
+    inputText.value = ''
     for (let i = 0; i < previewImages.value.length; i++) {
       const img = previewImages.value[i]
       const base64 = img.split(',')[1]
@@ -179,7 +185,7 @@ const handleSend = async () => {
         await chatStore.sendVisionMessage(
           props.sessionId,
           new File([base64ToBlob(base64)], `image_${i}.jpg`, { type: 'image/jpeg' }),
-          '请分析这张农作物图片',
+          prompt,
         )
       } catch (e) {
         console.error(`图片${i}识别异常:`, e)

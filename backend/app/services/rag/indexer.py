@@ -474,6 +474,43 @@ def add_documents(
         return len(docs)
 
 
+def remove_database_knowledge_index(knowledge_id, persist_dir: str = DEFAULT_PERSIST_DIR,
+                                    embed_model: str = EMBED_MODEL) -> int:
+    """从在线索引中原子移除某个数据库知识条目的全部块（删除 / 撤稿场景）。
+
+    只重新发布一代「不含该条目」的索引，其余块的向量沿用现有快照，不必全量重建。
+    返回移除的块数；条目本不在索引中则返回 0。
+    """
+    if not knowledge_id:
+        return 0
+    store = LocalVectorStore(persist_dir, embed_model)
+    prefix = f'kb:{knowledge_id}:'
+    ids = [d['id'] for d in store._docs
+           if (d.get('metadata') or {}).get('knowledge_id') == knowledge_id
+           or str(d.get('id', '')).startswith(prefix)]
+    if not ids:
+        return 0
+    store.delete(ids)
+    return len(ids)
+
+
+def sync_database_knowledge_index(item, persist_dir: str = DEFAULT_PERSIST_DIR,
+                                  embed_model: str = EMBED_MODEL) -> dict:
+    """把单条数据库知识同步进在线索引，保持「发布即可检索、撤稿即失效」。
+
+    - 已发布且内容非空：按 knowledge_id 整组替换其块（复用 add_documents 的原子语义，
+      只重新嵌入该条目，其余向量沿用现有快照）。
+    - 草稿 / 归档 / 内容被清空：移除其块，避免问答继续命中已失效内容。
+    """
+    docs = knowledge_documents(item) if item is not None else []
+    if docs:
+        add_documents(docs, persist_dir=persist_dir, embed_model=embed_model)
+        return {'action': 'upsert', 'chunks': len(docs)}
+    removed = remove_database_knowledge_index(
+        getattr(item, 'id', None), persist_dir=persist_dir, embed_model=embed_model)
+    return {'action': 'remove', 'chunks': removed}
+
+
 if __name__ == "__main__":
     import argparse
 

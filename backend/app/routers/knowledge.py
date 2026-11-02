@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated, List, Optional, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from pydantic import BaseModel, Field, field_validator
@@ -13,6 +14,44 @@ from app.models.db_models import Knowledge
 from app.utils import read_upload_capped, to_iso, validate_source_url
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
+logger = logging.getLogger(__name__)
+
+
+def _sync_knowledge_index(item_or_id, db=None, deleted: bool = False) -> str:
+    """让在线向量索引与数据库行保持一致（尽力而为，不阻断数据库写入）。
+
+    修改 → 整组替换该条目块；删除/撤稿 → 移除其块。
+    只在线上 MySQL 上发布：SQLite（单元测试 / 本地空库）直接跳过，
+    避免测试进程写到线上向量库（RAG_PERSIST_DIR 是全局的）。
+    """
+    if not getattr(settings, "RAG_ENABLED", False):
+        return "disabled"
+    try:
+        backend = db.get_bind().url.get_backend_name() if db is not None else None
+    except Exception:
+        backend = None
+    if backend != "mysql":
+        return f"skipped:{backend or 'unknown'}"
+    try:
+        from app.services.rag.indexer import (
+            remove_database_knowledge_index, sync_database_knowledge_index,
+        )
+        if deleted:
+            removed = remove_database_knowledge_index(item_or_id)
+            status = "remove" if removed else "noop"
+        else:
+            status = sync_database_knowledge_index(item_or_id).get("action", "noop")
+        try:
+            from app.services.rag.retriever import _retriever_cache
+            _retriever_cache.clear()
+        except Exception:  # 缓存清空失败不影响索引已发布的事实
+            logger.debug("清空检索缓存失败", exc_info=True)
+        return status
+    except ImportError:
+        return "disabled:embedding-unavailable"
+    except Exception as exc:
+        logger.warning("知识索引同步失败(%s): %s", item_or_id, exc)
+        return f"failed:{exc}"
 
 
 class KnowledgeCreate(BaseModel):
@@ -235,7 +274,8 @@ def update_knowledge(
     updated = storage.update_knowledge(
         knowledge_id, changed_by=current_user["id"], **payload
     )
-    return _to_response(updated)
+    index_status = _sync_knowledge_index(updated, db)
+    return _to_response(updated, index_status)
 
 
 @router.post("/{knowledge_id}/versions/{version_id}/restore", response_model=KnowledgeResponse,
@@ -261,7 +301,8 @@ def restore_knowledge_version(
         pest_disease=version.pest_disease, source=version.source,
         source_url=version.source_url, author=version.author, status=version.status,
     )
-    return _to_response(restored)
+    index_status = _sync_knowledge_index(restored, db)
+    return _to_response(restored, index_status)
 
 
 @router.delete("/{knowledge_id}", dependencies=[Depends(require_role(["expert", "admin"]))])
@@ -279,7 +320,8 @@ def delete_knowledge(
         raise HTTPException(status_code=403, detail="Not authorized to delete this knowledge")
 
     storage.delete_knowledge(knowledge_id)
-    return {"success": True, "message": "Knowledge deleted"}
+    index_status = _sync_knowledge_index(knowledge_id, db, deleted=True)
+    return {"success": True, "message": "Knowledge deleted", "index_status": index_status}
 
 
 @router.post("/import", dependencies=[Depends(require_role(["admin"]))])
@@ -337,6 +379,13 @@ def _import_json_content(content, filename, user_id, db):
     if any(not isinstance(item, dict) or not isinstance(item.get("content"), str)
            or not item["content"].strip() for item in data):
         raise HTTPException(status_code=422, detail="每条知识必须是包含非空content文本的对象")
+    # B7-2：结构化导入同样要校验来源链接协议，避免绕过创建/更新接口的白名单。
+    for item in data:
+        if item.get("source_url"):
+            try:
+                validate_source_url(item["source_url"])
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"知识来源链接协议无效: {exc}")
     importer = KnowledgeImporter(db)
     result = importer.import_structured_data(data, created_by=user_id)
     return {"success": result.get('failed', 0) == 0, "result": result}
@@ -389,8 +438,9 @@ def rebuild_vector_index(
     return {"success": True, "indexed_count": count, "forced": True}
 
 
-def _to_response(knowledge) -> KnowledgeResponse:
+def _to_response(knowledge, index_status: str = 'manual_publish') -> KnowledgeResponse:
     return KnowledgeResponse(
+        index_status=index_status,
         id=knowledge.id,
         title=knowledge.title,
         content=knowledge.content,

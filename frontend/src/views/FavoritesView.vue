@@ -9,7 +9,7 @@
       </div>
 
       <div class="filter-bar">
-        <el-radio-group v-model="filterType" @change="loadFavorites">
+        <el-radio-group v-model="filterType" @change="onFilterChange">
           <el-radio-button value="">全部</el-radio-button>
           <el-radio-button value="message">回答</el-radio-button>
           <el-radio-button value="knowledge">知识</el-radio-button>
@@ -36,6 +36,12 @@
           </div>
         </el-card>
       </div>
+
+      <div v-if="favorites.length > 0 || page > 1" class="pagination-bar">
+        <el-button size="small" :disabled="page === 1" @click="prevPage">上一页</el-button>
+        <span class="page-indicator">第 {{ page }} 页</span>
+        <el-button size="small" :disabled="!hasMore" @click="nextPage">下一页</el-button>
+      </div>
     </div>
   </div>
 </template>
@@ -51,6 +57,9 @@ import AppTopbar from '@/components/AppTopbar.vue'
 const loading = ref(false)
 const favorites = ref<Favorite[]>([])
 const filterType = ref('')
+const page = ref(1)
+const pageSize = 10
+const hasMore = ref(false)
 
 const typeLabel = (t: string) => ({ message: '回答', knowledge: '知识', diagnosis: '诊断' } as Record<string, string>)[t] || t
 const typeTag = (t: string) => ({ message: 'success', knowledge: 'warning', diagnosis: 'info' } as Record<string, any>)[t] || ''
@@ -58,11 +67,33 @@ const typeTag = (t: string) => ({ message: 'success', knowledge: 'warning', diag
 const loadFavorites = async () => {
   loading.value = true
   try {
-    favorites.value = await favoriteApi.list(filterType.value || undefined)
+    // B7-11：分页读取，后端默认上限 50，前端按页取更小的 10 条。
+    const res = await favoriteApi.list(filterType.value || undefined, (page.value - 1) * pageSize, pageSize)
+    favorites.value = res
+    hasMore.value = res.length === pageSize
   } catch {
     ElMessage.error('加载收藏失败')
   } finally {
     loading.value = false
+  }
+}
+
+const onFilterChange = () => {
+  page.value = 1
+  loadFavorites()
+}
+
+const prevPage = () => {
+  if (page.value > 1) {
+    page.value -= 1
+    loadFavorites()
+  }
+}
+
+const nextPage = () => {
+  if (hasMore.value) {
+    page.value += 1
+    loadFavorites()
   }
 }
 
@@ -103,4 +134,6 @@ onMounted(loadFavorites)
 .favorite-card h4 { margin: 8px 0; color: var(--ag-text); }
 .card-content { color: var(--ag-text-2); line-height: 1.6; white-space: pre-wrap; max-height: 160px; overflow: hidden; }
 .card-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.pagination-bar { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 18px; }
+.page-indicator { font-size: 13px; color: var(--ag-text-2); }
 </style>

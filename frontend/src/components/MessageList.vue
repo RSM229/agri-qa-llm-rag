@@ -11,13 +11,24 @@
         <div class="content">
           <div class="role-label">{{ message.role === 'user' ? '用户' : 'AI助手' }}</div>
           <div v-if="message.images?.length" class="message-images">
-            <img
+            <el-image
               v-for="(image, index) in message.images"
               :key="`${message.id}-image-${index}`"
               :src="imageSrc(image)"
-              alt="用户上传的作物图片"
+              :preview-src-list="message.images.map(imageSrc)"
+              :initial-index="index"
+              fit="contain"
               class="message-image"
-            />
+              preview-teleported
+              hide-on-click-modal
+            >
+              <template #error>
+                <div class="image-error">
+                  <el-icon><Picture /></el-icon>
+                  <span>图片加载失败</span>
+                </div>
+              </template>
+            </el-image>
           </div>
           <!-- 占位期间：气泡内显示三点，避免与下方输入指示器重复出现两个 AI 头像 -->
           <div v-if="isPending(message)" class="typing-indicator">
@@ -25,7 +36,12 @@
             <span class="dot"></span>
             <span class="dot"></span>
           </div>
-          <div v-else class="text" :class="{ streaming: isStreamingTail(message) }" v-html="formatContent(message.content)"></div>
+          <div
+            v-else-if="message.content"
+            class="text"
+            :class="{ streaming: isStreamingTail(message) }"
+            v-html="formatContent(message.content)"
+          ></div>
 
           <!-- 推理过程 -->
           <div v-if="message.reasoning_content" class="reasoning-section">
@@ -92,7 +108,7 @@
           <!-- 图片分析结果 -->
           <div v-if="message.metadata?.image_analysis" class="image-analysis">
             <el-alert
-              title="图片分析结果"
+              :title="message.metadata.image_analysis.recognition_status ? '图片识别待确认' : '图片分析结果'"
               :description="formatImageAnalysis(message.metadata.image_analysis)"
               type="info"
               show-icon
@@ -170,7 +186,7 @@
 import { ref, watch, nextTick, onUnmounted } from 'vue'
 import type { Message, Citation } from '@/types'
 import { ElMessage } from 'element-plus'
-import { User, ChatDotRound, ArrowRight, ArrowDown, VideoPlay, CopyDocument, Star, CollectionTag } from '@element-plus/icons-vue'
+import { User, ChatDotRound, ArrowRight, ArrowDown, VideoPlay, CopyDocument, Star, CollectionTag, Picture } from '@element-plus/icons-vue'
 import { chatApi, favoriteApi } from '@/api'
 import DOMPurify from 'dompurify'
 
@@ -256,9 +272,23 @@ const formatTime = (dateStr: string) => {
   })
 }
 
+// 服务端文件路径（/api/files/xxx.jpg）。注意：裸 base64 以 '/9j/4AAQ...' 开头，
+// 也满足 startsWith('/')，必须按「扩展名」而不是按前缀判断，否则历史消息里的图片会被当路径请求而加载失败。
+const SERVER_PATH_RE = /^\/[\w\-.%/]+\.(?:jpe?g|png|webp|gif)$/i
+// 裸 base64 不带 MIME，必须按魔数判断：PNG 的 'iVBOR' 与 JPEG 的 '/9j/' 不同，
+// 统一按 image/jpeg 声明会让 PNG/WebP/GIF 图片解码失败（表现就是历史记录里破图）。
+const BASE64_SIGNATURES: Array<[string, string]> = [
+  ['/9j/', 'image/jpeg'],
+  ['iVBORw0KGgo', 'image/png'],
+  ['R0lGOD', 'image/gif'],
+  ['UklGR', 'image/webp'],
+]
 const imageSrc = (image: string) => {
-  if (image.startsWith('data:') || image.startsWith('blob:') || image.startsWith('/')) return image
-  return `data:image/jpeg;base64,${image}`
+  if (!image) return ''
+  if (image.startsWith('data:') || image.startsWith('blob:')) return image
+  if (SERVER_PATH_RE.test(image)) return image
+  const mime = BASE64_SIGNATURES.find(([signature]) => image.startsWith(signature))?.[1] || 'image/jpeg'
+  return `data:${mime};base64,${image}`
 }
 
 const formatContent = (content: string) => {
@@ -272,6 +302,9 @@ const formatContent = (content: string) => {
 }
 
 const formatImageAnalysis = (analysis: any) => {
+  if (analysis?.recognition_status) {
+    return analysis.message || '暂无法可靠识别，请补充植物名称、症状和清晰近照。'
+  }
   if (!analysis) return ''
   if (typeof analysis === 'string') return analysis
   if (analysis.result) return analysis.result
@@ -482,7 +515,17 @@ onUnmounted(() => {
 .text blockquote { border-left: 3px solid var(--ag-primary); padding-left: 12px; margin: 8px 0; color: #666; font-style: italic; }
 
 .message-bubble.assistant .text { background: var(--ag-primary-soft); border-radius: 8px; }
-.message-bubble.user .text { background: var(--ag-primary); color: #fff; }
+.message-bubble.user .text {
+  background: var(--ag-primary);
+  color: #fff;
+  margin-left: auto;
+  width: fit-content;
+  max-width: 100%;
+  text-align: left;
+  /* 右下角收窄形成指向头像的“小尾巴” */
+  border-radius: 14px 4px 14px 14px;
+  box-shadow: 0 2px 10px rgba(17, 45, 32, 0.12);
+}
 .message-bubble.user .text strong { color: #fff; }
 
 .message-footer {
@@ -493,8 +536,42 @@ onUnmounted(() => {
 }
 
 .time { font-size: 12px; color: #999; }
-.message-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
-.message-image { display: block; max-width: min(320px, 100%); max-height: 260px; border-radius: 10px; object-fit: contain; background: #f5f7fa; }
+
+/* 用户上传图片：白底相框 + 圆角 + 轻阴影，点击可放大预览 */
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.message-bubble.user .message-images { justify-content: flex-end; }
+.message-image {
+  width: 220px;
+  height: 220px;
+  max-width: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #f7faf8;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 4px 14px rgba(17, 45, 32, 0.1);
+  cursor: zoom-in;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.message-image:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(17, 45, 32, 0.16);
+}
+.message-image :deep(img) { border-radius: 0; }
+.image-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  font-size: 12px;
+  color: var(--ag-text-3, #999);
+}
 .speak-btn, .copy-btn, .feedback-btn { font-size: 12px; padding: 0; }
 .speak-btn { color: var(--ag-primary); }
 .speak-btn:hover, .speak-btn.playing { color: var(--ag-primary-dark); }

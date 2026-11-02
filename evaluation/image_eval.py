@@ -2,7 +2,7 @@
 
 贪method: 从 PlantVillage + PlantDoc 的 L1 标注样本训练/测试。
   - 仅选用样本数 >= min_samples_per_class 的 crop+disease 类别
-  - 80/20 分层划分
+  - 默认 PlantVillage 训练、PlantDoc 独立测试，并排除跨集合重复文件/标注组
   - MobileNetV3-small 预训练权重 → 替换分类头 → 微调
 指标:
   - overall_accuracy(要求 >= 80%)
@@ -12,6 +12,7 @@
   python -m evaluation.image_eval --epochs 3 --max-per-class 300
 """
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -49,8 +50,8 @@ def build_dataset(rows, min_samples=120, max_per_class=400):
         if r.get("verification", 0) == 0:
             continue  # 仅用 L1/L2 标注
         label = f"{r.get('crop','')}|{r.get('disease','')}"
-        if not label or "|健康" in label:
-            continue  # 跳过健康类(简化)
+        if not r.get("crop") or not r.get("disease"):
+            continue
         groups[label].append(r)
     out = {}
     for label, items in groups.items():
@@ -61,16 +62,47 @@ def build_dataset(rows, min_samples=120, max_per_class=400):
     return out
 
 
+def split_by_source(rows, test_source, root=PROJECT_ROOT):
+    """Hold out an entire source; remove train duplicates of held-out files/groups."""
+    train, test = [], []
+    for row in rows:
+        if not row.get("verification") or not row.get("crop") or not row.get("disease"):
+            continue
+        if not row.get("source_dataset"):
+            raise ValueError("有效图像必须标记source_dataset，以便隔离来源")
+        path = os.path.join(root, row["image_path"].replace("\\", "/"))
+        if not os.path.isfile(path):
+            continue
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        entry = dict(row, content_sha256=digest.hexdigest())
+        (test if row.get("source_dataset") == test_source else train).append(entry)
+    hashes = {row["content_sha256"] for row in test}
+    group_keys = ("plant_id", "capture_group", "duplicate_group")
+    heldout_groups = {(key, str(row[key])) for row in test for key in group_keys if row.get(key)}
+    clean_train = [row for row in train if row["content_sha256"] not in hashes
+                   and not any((key, str(row[key])) in heldout_groups
+                               for key in group_keys if row.get(key))]
+    if not clean_train or not test:
+        raise ValueError("独立来源划分后训练集或测试集为空；请提供两个有效来源")
+    return clean_train, test, len(train) - len(clean_train)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--min-samples", type=int, default=120)
     ap.add_argument("--max-per-class", type=int, default=400)
-    ap.add_argument("--train-ratio", type=float, default=0.8)
+    ap.add_argument("--test-source", default="plantdoc", help="整个来源只用于测试，默认plantdoc")
+    ap.add_argument("--reject-threshold", type=float, default=0.5)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--report-dir", default=os.path.join(os.path.dirname(__file__), "reports"))
     args = ap.parse_args()
+    if not 0 <= args.reject_threshold <= 1:
+        ap.error("reject-threshold必须在0和1之间")
 
     try:
         import torch
@@ -83,8 +115,10 @@ def main():
         return 1
 
     print("[image] 加载清单 ...")
+    torch.manual_seed(42)
     rows = load_manifests()
-    groups = build_dataset(rows, args.min_samples, args.max_per_class)
+    train_rows, test_rows, duplicates_removed = split_by_source(rows, args.test_source)
+    groups = build_dataset(train_rows, args.min_samples, args.max_per_class)
     labels = sorted(groups.keys())
     label2idx = {l: i for i, l in enumerate(labels)}
     print(f"[image] 有效类别(样本>={args.min_samples}): {len(labels)}")
@@ -94,18 +128,15 @@ def main():
         return 1
 
     # 汇总样本
-    samples = []  # (path, label_idx)
+    train = []  # (path, label_idx)
     for label, items in groups.items():
         for r in items:
             fp = os.path.join(PROJECT_ROOT, r["image_path"].replace("\\", "/"))
             if os.path.exists(fp):
-                samples.append((fp, label2idx[label]))
-    random.seed(42)
-    random.shuffle(samples)
-    train_n = int(len(samples) * args.train_ratio)
-    train = samples[:train_n]
-    test = samples[train_n:]
-    print(f"[image] 总样本 {len(samples)} / 训练 {len(train)} / 测试 {len(test)}")
+                train.append((fp, label2idx[label]))
+    test = [(os.path.join(PROJECT_ROOT, row["image_path"].replace("\\", "/")),
+             label2idx.get(f"{row['crop']}|{row['disease']}", -1)) for row in test_rows]
+    print(f"[image] 独立来源 {args.test_source} / 训练 {len(train)} / 测试 {len(test)}")
 
     tf_train = transforms.Compose([
         transforms.Resize(256), transforms.RandomCrop(224),
@@ -171,6 +202,7 @@ def main():
     conf = defaultdict(Counter)
     lat_sum = 0.0
     n_inf = 0
+    unknown_total, unknown_rejected, known_rejected = 0, 0, 0
     with torch.no_grad():
         for x, y in test_loader:
             x, y = x.to(device), y.to(device)
@@ -178,13 +210,19 @@ def main():
             out = model(x)
             lat_sum += time.perf_counter() - t0
             n_inf += x.size(0)
-            _, pred = out.max(1)
+            probabilities, pred = torch.softmax(out, dim=1).max(1)
             for j in range(y.size(0)):
                 yy, pp = y[j].item(), pred[j].item()
+                rejected = probabilities[j].item() < args.reject_threshold
+                if yy == -1:
+                    unknown_total += 1
+                    unknown_rejected += int(rejected)
+                    continue
+                known_rejected += int(rejected)
                 total += 1
                 perclass[yy][1] += 1
                 conf[yy][pp] += 1
-                if yy == pp:
+                if yy == pp and not rejected:
                     correct += 1
                     perclass[yy][0] += 1
 
@@ -201,6 +239,24 @@ def main():
 
     report = {
         "module": "image",
+        "evaluation_scope": "trained_classifier_source_holdout_not_deployed_pipeline",
+        "split": "source_holdout",
+        "test_source": args.test_source,
+        "cross_split_duplicates_removed": duplicates_removed,
+        "healthy_classes_included": any(label.endswith("|健康") for label in labels),
+        "healthy_test_samples": sum(row["disease"] == "健康" for row in test_rows),
+        "known_test_samples": total,
+        "accuracy_scope": "known_classes_after_rejection",
+        "train_sources": sorted({row["source_dataset"] for items in groups.values() for row in items}),
+        "split_fingerprint": hashlib.sha256(json.dumps({
+            "train": sorted((row["image_path"], row["content_sha256"]) for items in groups.values() for row in items),
+            "test": sorted((row["image_path"], row["content_sha256"]) for row in test_rows),
+        }, sort_keys=True).encode()).hexdigest(),
+        "unknown_samples": unknown_total,
+        "unknown_rejection_rate": round(unknown_rejected / unknown_total * 100, 2) if unknown_total else None,
+        "unknown_rejection_verified": unknown_total > 0,
+        "known_rejected": known_rejected,
+        "reject_threshold": args.reject_threshold,
         "classes": len(labels),
         "train_samples": len(train),
         "test_samples": len(test),

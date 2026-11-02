@@ -110,6 +110,7 @@
           <h3>{{ chatStore.currentSession?.title || 'AI赋农' }}</h3>
         </div>
         <div class="header-right">
+          <el-button text size="small" class="nav-btn" @click="router.push('/learning')">持续改进</el-button>
           <el-button
             type="text"
             size="small"
@@ -198,7 +199,7 @@
               <div class="quick-icon"><el-icon><Microphone /></el-icon></div>
               <div class="quick-text">
                 <strong>语音提问</strong>
-                <span>支持普通话、粤语、客家话</span>
+                <span>支持普通话、粤语</span>
               </div>
             </div>
           </div>
@@ -259,6 +260,10 @@
           placeholder="补充说明（选填）"
           style="margin-top: 12px"
         />
+        <el-checkbox v-model="feedbackForm.learningConsent" style="margin-top: 12px; height: auto; white-space: normal">
+          同意将本次问题、回答及纠错说明提供专家审核，并在脱敏后用于知识或训练材料改进。
+        </el-checkbox>
+        <p><router-link to="/learning">管理学习材料及撤回授权</router-link></p>
       </div>
       <template #footer>
         <el-button @click="feedbackVisible = false">取消</el-button>
@@ -280,7 +285,7 @@ import {
   FirstAidKit, CollectionTag, Camera, Microphone
 } from '@element-plus/icons-vue'
 import type { Session } from '@/types'
-import { feedbackApi } from '@/api'
+import { feedbackApi, learningApi } from '@/api'
 import MessageList from '@/components/MessageList.vue'
 import ChatInput from '@/components/ChatInput.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
@@ -299,7 +304,7 @@ const renameInput = ref<HTMLInputElement | null>(null)
 const feedbackVisible = ref(false)
 const feedbackSubmitting = ref(false)
 const feedbackMessageId = ref<string | null>(null)
-const feedbackForm = ref({ rating: 5, category: 'accuracy', comment: '' })
+const feedbackForm = ref({ rating: 5, category: 'accuracy', comment: '', learningConsent: false })
 
 const commonQuestions = [
   '番茄叶子发黄怎么办？',
@@ -436,21 +441,34 @@ const handleQuickQuestion = (question: string) => {
 
 const handleFeedback = (messageId: string) => {
   feedbackMessageId.value = messageId
-  feedbackForm.value = { rating: 5, category: 'accuracy', comment: '' }
+  feedbackForm.value = { rating: 5, category: 'accuracy', comment: '', learningConsent: false }
   feedbackVisible.value = true
 }
 
 const submitFeedback = async () => {
+  if (feedbackSubmitting.value) return
   feedbackSubmitting.value = true
   try {
-    await feedbackApi.create({
+    const saved = await feedbackApi.create({
       message_id: feedbackMessageId.value || undefined,
       session_id: chatStore.currentSessionId || undefined,
       rating: feedbackForm.value.rating,
       category: feedbackForm.value.category,
       comment: feedbackForm.value.comment,
     })
-    ElMessage.success('感谢您的反馈')
+    if (feedbackForm.value.learningConsent) {
+      const index = chatStore.currentMessages.findIndex(item => item.id === feedbackMessageId.value)
+      const original = index >= 0 ? chatStore.currentMessages[index] : undefined
+      const question = chatStore.currentMessages.slice(0, Math.max(0, index)).reverse().find(item => item.role === 'user')
+      try {
+        await learningApi.submit({ kind: 'text', consent: true, feedback_id: saved.feedback.id,
+          question: (question?.content || '本次回答纠错').slice(0, 4000),
+          proposed_answer: `原回答（待核实）：${original?.content || ''}\n用户纠错说明：${feedbackForm.value.comment}`.slice(0, 10000) })
+        ElMessage.success('反馈已提交，改进材料待专家审核')
+      } catch {
+        ElMessage.warning('反馈已保存；学习材料未提交，可到持续改进中心关联这条反馈后重试')
+      }
+    } else ElMessage.success('感谢您的反馈')
     feedbackVisible.value = false
   } catch {
     ElMessage.error('反馈提交失败')

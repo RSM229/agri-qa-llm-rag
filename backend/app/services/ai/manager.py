@@ -1,3 +1,4 @@
+from contextlib import aclosing
 from typing import Optional, List, Dict, Any, AsyncGenerator
 from app.services.ai.provider import ProviderManager, BaseProvider
 from app.services.ai.ollama import OllamaProvider, OllamaSyncProvider, resolve_model
@@ -101,12 +102,14 @@ async def stream_chat(
     provider_name = normalize_text_provider(text_provider)
     # 模型别名（local / 7b / 14b）在这里统一解析
     resolved_model = resolve_model(model) if model else None
-    async for chunk in manager.stream_chat_with_fallback(
+    source = manager.stream_chat_with_fallback(
         messages,
         system_prompt=system_prompt,
         preferred_providers=[provider_name],
         temperature=temperature,
         max_tokens=max_tokens,
         model=resolved_model,
-    ):
-        yield chunk
+    )
+    async with aclosing(source):
+        async for chunk in source:
+            yield chunk

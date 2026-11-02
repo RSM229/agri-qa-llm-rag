@@ -449,6 +449,7 @@ class StorageService:
 
         new_status = kwargs.get("status")
         new_reply = kwargs.get("reply")
+        next_meta = None
         if new_status is not None or new_reply is not None:
             meta = dict(feedback.meta or {})
             history = list(meta.get("history") or [])
@@ -459,13 +460,28 @@ class StorageService:
                 "reply": new_reply if new_reply is not None else (feedback.reply or ""),
             })
             meta["history"] = history
-            feedback.meta = meta
+            next_meta = meta
 
-        for key, value in kwargs.items():
-            if value is not None and hasattr(feedback, key):
-                setattr(feedback, key, value)
-        feedback.version = (feedback.version or 0) + 1
+        values = {
+            key: value for key, value in kwargs.items()
+            if value is not None and hasattr(feedback, key)
+        }
+        if next_meta is not None:
+            values["meta"] = next_meta
+        values["version"] = (feedback.version or 0) + 1
+
+        # 条件更新（CAS）：把版本判断下推到 SQL，避免「两个请求都读到 v1、
+        # 都通过校验、后写覆盖先写」的丢失更新；不带 expected_version 时退化为普通更新。
+        query = self.db.query(Feedback).filter(Feedback.id == feedback_id)
+        if expected_version is not None:
+            query = query.filter(Feedback.version == expected_version)
+        updated_rows = query.update(values, synchronize_session=False)
+        if not updated_rows:
+            self.db.rollback()
+            return None
         self.db.commit()
+        # 条件更新绕过了 ORM 一致性维护，显式让会话丢弃旧快照再取最新值。
+        self.db.expire(feedback, ["version", "meta", "status", "reply", "updated_at"])
         self.db.refresh(feedback)
         return feedback
 
