@@ -1157,9 +1157,13 @@ def _continue_diagnosis(diagnosis_id, request, current_user, db):
         }
 
     # Copy every needed value, then end the read transaction before retrieval/inference.
+    # 真实对象是 ORM 实体（按列取快照）；测试桩是 SimpleNamespace，没有 __table__，退化为属性拷贝。
     from types import SimpleNamespace
-    diagnosis = SimpleNamespace(**{column.name: getattr(diagnosis, column.name)
-                                  for column in diagnosis.__table__.columns})
+    if hasattr(diagnosis, "__table__"):
+        diagnosis = SimpleNamespace(**{column.name: getattr(diagnosis, column.name)
+                                      for column in diagnosis.__table__.columns})
+    else:
+        diagnosis = SimpleNamespace(**dict(vars(diagnosis)))
     db.rollback()
 
     # 添加用户补充信息
@@ -1183,14 +1187,29 @@ def _continue_diagnosis(diagnosis_id, request, current_user, db):
                 "source": d.get("source", ""),
             })
 
-    # 用户选择直接出结果时，无需再调用模型判断是否继续追问。
-    assessment = {"confidence": diagnosis.confidence} if request.skip else assess_diagnosis(
-        crop=diagnosis.crop,
-        symptoms=symptoms,
-        conditions=diagnosis.conditions or "", medications=diagnosis.medications or "",
-        image_analysis=(diagnosis.image_analysis or {}).get("summary", ""),
-        retrieved_docs=retrieved_docs,
-    )
+    # 用户选择「跳过，直接生成结果」：不再调用评估模型判断是否继续追问，
+    # 但应做"尽力而为"的综合诊断（best-effort），而不是永远返回「信息不足」。
+    # sufficient 置 True 以触发 generate_diagnosis；置信度沿用既有值，模型会在结论中自述不确定性。
+    if request.skip:
+        # 跳过时不调用评估模型，原记录可能还没有置信度（首次诊断只判定了「需追问」），
+        # 若直接沿用 0，最终结论的可信度会显示为 0%，与结论正文自述的「可信度：中」矛盾。
+        # 这里用候选病害中最高的检索置信度兜底，与模型自评保持同一量级。
+        skip_confidence = float(diagnosis.confidence or 0.0)
+        if not skip_confidence and candidates:
+            skip_confidence = max(float(c.get("confidence") or 0.0) for c in candidates)
+        assessment = {
+            "confidence": skip_confidence,
+            "sufficient": True,
+            "questions": [],
+        }
+    else:
+        assessment = assess_diagnosis(
+            crop=diagnosis.crop,
+            symptoms=symptoms,
+            conditions=diagnosis.conditions or "", medications=diagnosis.medications or "",
+            image_analysis=(diagnosis.image_analysis or {}).get("summary", ""),
+            retrieved_docs=retrieved_docs,
+        )
 
     max_rounds = settings.DIAGNOSIS_MAX_ROUNDS
     if not request.skip and assessment.get("sufficient") is not True and (max_rounds == 0 or len(symptoms) < max_rounds):

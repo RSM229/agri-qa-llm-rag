@@ -99,6 +99,26 @@
               <p class="upload-hint">可上传叶片、果实或整株照片；也可以只填写症状描述</p>
             </el-form-item>
 
+            <!-- 诊断充分度提示：提交前让用户知道还差什么 -->
+            <div class="sufficiency-panel" v-if="!chatStore.currentDiagnosis || isTerminalDiagnosis">
+              <div class="sufficiency-head">
+                <el-icon><InfoFilled /></el-icon>
+                <span class="sufficiency-title">诊断充分度</span>
+                <span class="sufficiency-badge" :class="sufficiencyLevel.class">{{ sufficiencyLevel.text }}</span>
+              </div>
+              <ul class="sufficiency-list">
+                <li v-for="item in sufficiencyItems" :key="item.label" :class="{ done: item.done }">
+                  <el-icon class="s-icon">
+                    <Check v-if="item.done" />
+                    <WarningFilled v-else-if="item.required" />
+                    <InfoFilled v-else />
+                  </el-icon>
+                  <span class="s-label">{{ item.label }}</span>
+                  <span v-if="!item.done && item.tip" class="s-tip">{{ item.tip }}</span>
+                </li>
+              </ul>
+            </div>
+
             <el-form-item>
               <el-button type="primary" size="large" :loading="diagnosing" @click="handleStartDiagnosis" style="width: 100%">
               <el-icon v-if="!chatStore.currentDiagnosis || isTerminalDiagnosis"><FirstAidKit /></el-icon>
@@ -143,7 +163,7 @@
           <template #header>
             <div class="card-header">
               <span>诊断结果</span>
-              <el-tag v-if="chatStore.currentDiagnosis.status !== 'inconclusive'" :type="getConfidenceType(chatStore.currentDiagnosis.confidence)">
+              <el-tag v-if="!['inconclusive', 'failed'].includes(chatStore.currentDiagnosis.status)" :type="getConfidenceType(chatStore.currentDiagnosis.confidence)">
                 可信度 {{ (chatStore.currentDiagnosis.confidence * 100).toFixed(0) }}%
               </el-tag>
             </div>
@@ -221,7 +241,7 @@ import { ref, reactive, watch, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useChatStore } from '@/stores/chat'
 import { knowledgeApi, chatApi } from '@/api'
-import { FirstAidKit, Refresh, Plus, Download, Reading, ChatDotRound } from '@element-plus/icons-vue'
+import { FirstAidKit, Refresh, Plus, Download, Reading, ChatDotRound, Check, WarningFilled, InfoFilled } from '@element-plus/icons-vue'
 import AppTopbar from '@/components/AppTopbar.vue'
 import { compressImage } from '@/utils/imageCompress'
 import { useRoute, useRouter } from 'vue-router'
@@ -307,6 +327,46 @@ const answerPlaceholder = (question: string): string => {
 
 const splitAnswer = (value: string): string[] =>
   (value || '').split(/[；;，,]/).map((s) => s.trim()).filter(Boolean)
+
+// 诊断充分度：实时告诉用户还差哪些信息，避免提交后才拿到「信息不足」。
+// 「泛化症状」（发黄/斑点/卷曲等）即使填了多条也不足以区分病害，必须带具体细节才算达标——
+// 稻瘟病、白叶枯病、胡麻叶斑病、纹枯病、缺素症在仅有泛化症状时高度共存。
+const GENERIC_SYMPTOMS = new Set(['叶片发黄', '叶片有斑点', '叶片卷曲皱缩', '叶片枯焦'])
+const sufficiencyItems = computed(() => {
+  const hasCrop = !!form.crop.trim()
+  const symptomList = splitAnswer(form.symptoms)
+  const specific = symptomList.filter((s) => !GENERIC_SYMPTOMS.has(s)).length
+  const hasImage = imageFileList.value.length > 0
+  const hasConditions = !!form.conditions.trim()
+  const hasMed = !!form.medications.trim()
+  const symptomDone = symptomList.length >= 2 && specific > 0
+  return [
+    { label: '已选择作物', done: hasCrop, required: true, tip: '' },
+    {
+      label: '症状描述（≥2 条且含具体细节）',
+      done: symptomDone,
+      required: true,
+      tip: '发黄/斑点/卷曲是多种病害共有表现，建议补充：病斑颜色与形状、发生部位、蔓延快慢',
+    },
+    {
+      label: '上传叶片 / 果实照片',
+      done: hasImage,
+      required: false,
+      tip: '有图可显著提升鉴别力，强烈建议上传',
+    },
+    { label: '环境条件（温湿度 / 天气）', done: hasConditions, required: false, tip: '' },
+    { label: '既往用药', done: hasMed, required: false, tip: '' },
+  ]
+})
+
+const sufficiencyLevel = computed(() => {
+  const items = sufficiencyItems.value
+  const requiredMissing = items.filter((i) => i.required && !i.done).length
+  const recommendMissing = items.filter((i) => !i.required && !i.done).length
+  if (requiredMissing > 0) return { text: '信息偏少，可能返回「信息不足」', class: 'level-bad' }
+  if (recommendMissing > 0) return { text: '可出结果，补充图片 / 环境会更准', class: 'level-ok' }
+  return { text: '信息较充分', class: 'level-good' }
+})
 
 // 症状描述里的一键短语，点一下追加、再点取消，避免用户只会写「叶子发黄」
 const SYMPTOM_PRESETS = [
@@ -404,7 +464,8 @@ const handleStartDiagnosis = async () => {
       await loadRecommendedKnowledge(response.candidates[0].name)
     }
     
-    ElMessage.success(response.message || '诊断完成')
+    if (response.status === 'failed') ElMessage.error('诊断报告生成失败，请重试')
+    else ElMessage.success(response.message || '诊断完成')
   } catch (error) {
     console.error('诊断失败:', error)
     ElMessage.error('诊断失败，请重试')
@@ -419,7 +480,8 @@ const submitAnswers = async () => {
 
   // 按问题顺序拼成「问：… 答：…」，只带答过的问题；这样后端拿到的是成对信息，
   // 不会因为只答第 2 题而丢掉它对应的是哪个问题。
-  const questions = chatStore.currentDiagnosis.questions || []
+  // currentDiagnosis 是 any，显式标注后 map/filter 回调才有入参类型（否则 vue-tsc 报隐式 any）
+  const questions: string[] = chatStore.currentDiagnosis.questions || []
   const pairs = questions
     .map((q, idx) => ({ q, a: (answers[`q${idx}`] || '').trim() }))
     .filter((item) => item.a)
@@ -453,7 +515,9 @@ const skipQuestions = async () => {
   try {
     await chatStore.continueDiagnosis(chatStore.currentDiagnosis.id, '', true)
     Object.keys(answers).forEach(k => answers[k] = '')
-    ElMessage.warning('已结束追问，信息不足时建议咨询农技人员复核')
+    // 跳过不再直接判「信息不足」：后端会按现有信息做 best-effort 综合诊断，
+    // 因此这里给的是「已生成、但可信度偏低、建议复核」的提示，而不是「已结束追问」。
+    ElMessage.warning('已按现有信息生成综合诊断，可信度可能偏低，建议补充图片或咨询农技人员复核')
   } catch (error) {
     console.error('跳过补充问诊失败:', error)
     ElMessage.error('生成诊断结果失败，请重试')
@@ -535,7 +599,8 @@ ${saved.treatment_advice || ""}
 ${saved.prevention_advice || ""}
 
 可信度: ${((saved.confidence || 0) * 100).toFixed(0)}%
-诊断时间: ${new Date(saved.created_at).toLocaleString('zh-CN')}
+开始时间: ${new Date(saved.created_at).toLocaleString('zh-CN')}
+结果更新时间: ${new Date(saved.updated_at || saved.created_at).toLocaleString('zh-CN')}
 导出时间: ${new Date().toLocaleString('zh-CN')}
 审核版本: ${saved.version}
 `
@@ -572,6 +637,31 @@ watch(() => chatStore.currentDiagnosis?.candidates, (newVal) => {
 
 .diagnosis-form .el-form-item { margin-bottom: 16px; }
 .upload-hint { margin: 8px 0 0; font-size: 12px; color: #999; }
+
+/* 诊断充分度面板：提交前预判「会不会被判信息不足」 */
+.sufficiency-panel {
+  margin: 4px 0 18px; padding: 12px 14px;
+  border: 1px solid var(--ag-border); border-radius: var(--ag-radius-sm);
+  background: var(--ag-primary-bg);
+}
+.sufficiency-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.sufficiency-title { font-size: 13px; font-weight: 500; color: var(--ag-text); }
+.sufficiency-badge {
+  margin-left: auto; padding: 2px 8px; border-radius: 10px;
+  font-size: 12px; line-height: 1.6; white-space: nowrap;
+}
+.sufficiency-badge.level-bad { background: #fdecec; color: #c0392b; }
+.sufficiency-badge.level-ok { background: var(--ag-accent-soft); color: var(--ag-accent-dark); }
+.sufficiency-badge.level-good { background: #e6f4ea; color: #23703f; }
+.sufficiency-list { margin: 0; padding: 0; list-style: none; }
+.sufficiency-list li {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px;
+  padding: 3px 0; font-size: 12.5px; line-height: 1.6; color: var(--ag-text-2);
+}
+.sufficiency-list li .s-icon { flex: none; font-size: 13px; color: var(--ag-text-3); align-self: center; }
+.sufficiency-list li.done .s-icon { color: #23703f; }
+.sufficiency-list li.done .s-label { color: var(--ag-text-3); text-decoration: line-through; }
+.sufficiency-list li .s-tip { flex-basis: 100%; padding-left: 19px; font-size: 11.5px; color: var(--ag-text-3); }
 
 .questions-section { margin-top: 20px; padding-top: 20px; border-top: 1px solid #e8e8e8; }
 .questions-section h4 { margin: 0 0 16px; color: #1a1a1a; }
