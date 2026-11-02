@@ -137,6 +137,9 @@ datasets/speech/models/
 datasets/images/sources/
 datasets/images/packages/
 datasets/images/yolo/
+datasets/images/all/
+datasets/images/all_trash/
+datasets/images/dedup_manifest.json
 datasets/images/manifests/*.jsonl
 *.lnk
 backend/data/
