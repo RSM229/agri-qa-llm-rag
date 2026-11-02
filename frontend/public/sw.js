@@ -1,5 +1,5 @@
-const CACHE_NAME = 'agri-qa-v2'
-const STATIC_CACHE = 'agri-qa-static-v2'
+const CACHE_NAME = 'agri-qa-v3-auth-20261029'
+const STATIC_CACHE = 'agri-qa-static-v3-auth-20261029'
 
 const STATIC_ASSETS = [
   '/',
@@ -36,7 +36,8 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return
 
   if (url.pathname.startsWith('/api/')) {
-    const isOfflineKnowledge = url.pathname.startsWith('/api/knowledge') || url.pathname.startsWith('/api/cases')
+    const isOfflineKnowledge = !request.headers.has('Authorization') &&
+      (url.pathname.startsWith('/api/knowledge') || url.pathname.startsWith('/api/cases'))
     event.respondWith(
       fetch(request).then((response) => {
         if (isOfflineKnowledge && response.ok) {
@@ -62,6 +63,12 @@ self.addEventListener('fetch', (event) => {
         )
       })
     )
+    return
+  }
+
+  // A release must fetch current HTML instead of returning a cached login implementation.
+  if (request.mode === 'navigate') {
+    event.respondWith(fetch(request).catch(() => caches.match('/')))
     return
   }
 

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "agent-skills-platform": {
+      "source": "FrancyJGLisboa/agent-skill-creator",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "44ac2af5804da81b446a97608e8fb20c3dcb90061d2aa8e77ebb3fd5f1596347"
+    }
+  }
+}

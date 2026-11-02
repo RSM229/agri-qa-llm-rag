@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "test:stores": "node tests/stores.cjs",
     "dev": "vite",
     "build": "vue-tsc && vite build",
     "preview": "vite preview",
