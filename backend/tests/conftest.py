@@ -15,10 +15,18 @@
 import atexit
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 仓库根与 backend 是两个不同的包根：`app` 在 backend 下，评测用的 `evaluation`
+# 在仓库根下。pytest 只会把 backend 放进 sys.path，于是
+# `from evaluation import run_all` 在收集阶段就 ImportError。
+# conftest 顶层代码先于测试模块导入执行，在此补上仓库根即可。
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 def _live_persist_dir() -> Path | None:
